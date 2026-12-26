@@ -1,0 +1,2126 @@
+untyped
+
+global function TF2BOT_OfflineDelayedBots_AfterMapSpawn
+global function TF2BOT_OfflineAggroHints
+global function TF2BOT_DumpMovementPhysics
+
+const int TF2BOT_DELAYED_TARGET_PLAYERS = 16
+const int TF2BOT_FFA_TEAM_START = 7
+const int TF2BOT_TITAN_HUNTER_SIM_TYPE = 18
+const int TF2BOT_TITAN_HUNTERS_PER_TEAM = 2
+const int TF2BOT_TITAN_HUNTER_MIN_HEALTH = 35
+const float TF2BOT_STUCK_IDLE_SECONDS = 5.0
+const float TF2BOT_STUCK_JUMP_SECONDS = 1.5
+const float TF2BOT_STUCK_MOVE_DISTANCE = 24.0
+
+// AI tuning knobs (2026-12-26).
+const int TF2BOT_RUSH_SIM_TYPE = 15                // v3.8: sim 15 = 走到 BotSetTargetPos (战线推进用, 14 是追最近敌人)
+const float TF2BOT_RUSH_ENGAGE_DISTANCE = 550.0    // v4.15 (包 v4.5): 冲刺门槛 900→550, 更早冲脸
+const float TF2BOT_RUSH_STOP_DISTANCE = 420.0      // v4.15: 配 ENGAGE 550 = 迟滞 130
+const float TF2BOT_STAND_MOVE_DISTANCE = 160.0     // less than this many units per 1s tick = slow/camping
+const float TF2BOT_STAND_SECONDS = 1.5             // v3.8 削弱: 1.2→1.5
+const float TF2BOT_STAND_BURST_SECONDS = 1.4
+const float TF2BOT_STAND_BURST_COOLDOWN = 1.0
+const int TF2BOT_AIM_PENALTY_SPEED = 100           // bot_aim_penalty_speed; plugin default is 100
+
+// Role tuning (2026-12-26 v2): solo flanker + sniper perch.
+const int TF2BOT_ROLE_NONE = 0
+const int TF2BOT_ROLE_FLANK = 1                  // 单走绕后
+const int TF2BOT_ROLE_PERCH = 2                  // 蹲点架狙
+const float TF2BOT_ROLE_CHANCE = 0.7             // v3.9.5: 有每队名额上限(1+1), 概率调高以保证总有人单走/绕后
+const float TF2BOT_ROLE_REROLL_SECONDS = 8.0     // 没角色时多久再掷
+const float TF2BOT_FLANK_ROUTE_SECONDS = 12.0    // 绕后赶路最多给多久
+const float TF2BOT_FLANK_HOLD_SECONDS = 6.0      // 到位后打多久
+const float TF2BOT_FLANK_ARRIVE_DISTANCE = 420.0
+const float TF2BOT_FLANK_SIDE_OFFSET = 650.0     // 绕到敌方侧后方的横向偏移
+const float TF2BOT_FLANK_BEHIND_OFFSET = 520.0   // 绕到敌方身后多深
+const float TF2BOT_PERCH_ROUTE_SECONDS = 10.0
+const float TF2BOT_PERCH_HOLD_SECONDS = 16.0     // 架点时间, 到点换位
+const float TF2BOT_PERCH_ARRIVE_DISTANCE = 320.0
+const float TF2BOT_PERCH_AHEAD_DISTANCE = 700.0  // 架点在我方与敌方连线上的位置
+const float TF2BOT_PERCH_SIDE_OFFSET = 700.0
+const int TF2BOT_FLANKERS_PER_TEAM = 1            // 每队同时最多几个单走绕后
+const int TF2BOT_PERCH_PER_TEAM = 1              // 每队同时最多几个架点
+const float TF2BOT_FLANK_WAYPOINT_SIDE = 900.0    // 阶段0: 先贴我方侧翼外沿绕出去
+const float TF2BOT_FLANK_WAYPOINT_FORWARD = 250.0
+const float TF2BOT_FLANK_WAYPOINT_REACH = 420.0
+const float TF2BOT_FLANK_WAYPOINT_TIMEOUT = 3.5   // v3.8: 5→3.5
+const float TF2BOT_BREAK_ROLE_DISTANCE = 1400.0    // v4.15 (包 v4.5): 敌人进 1400u 且自己在挨打 → 放弃单走/蹲点
+const float TF2BOT_BREAK_ROLE_CLOSE_DISTANCE = 600.0 // v4.15: 敌人贴到 600u 内 → 无条件放弃角色回正面车队
+
+struct
+{
+	array<vector> lastPos
+	array<float> stillSince
+	array<float> jumpUntil
+	array<vector> slowPos
+	array<float> slowSince
+	array<float> mobilityUntil
+	array<float> mobilityCooldown
+} tf2botMovementState
+
+struct
+{
+	array<int> role
+	array<float> roleUntil
+	array<float> roleReroll
+	array<float> roleFightUntil
+	array<float> roleHoldUntil
+	array<vector> roleTarget
+	array<vector> roleWaypoint
+	array<float> roleStageSince
+	array<int> roleStage
+	array<vector> rolePos
+	array<float> rolePosTime
+} tf2botRoleState
+
+array<string> tf2botPrimaryByIndex = []
+
+struct
+{
+	array<float> revengeUntil
+	array<int> revengeTeam
+} tf2botKillState
+
+string tf2botAggroHints = ""
+
+array<int> tf2botKdKills = []
+array<int> tf2botKdDeaths = []
+array<float> tf2botKdNextReroll = []
+// v4.1: 上把死在哪 (复活换线记忆) + 公屏互动限流
+array<vector> tf2botLastDeathPos = []
+array<float> tf2botLastDeathTime = []
+float tf2botChatLastGlobal = -999.0
+array<float> tf2botChatLastBot = []
+bool tf2botSaidGg = false
+
+// v3.9.1 预烘焙勾爪锚点 (map_routes_<map>.json top8, 由 bake_routes_from_log.py 产出)
+array<vector> tf2botBakedAnchors = []
+
+bool tf2botCallbacksRegistered = false
+array<int> tf2botDmgAttacker = []
+array<float> tf2botDmgUntil = []
+table<int, float> tf2botDoomedUntil = {}
+
+// Light diagnostics for tuning (printed every 30 updates).
+int tf2botTuneTicks = 0
+float tf2botTuneSpeedSum = 0.0
+int tf2botTuneSpeedCount = 0
+int tf2botTuneRushCount = 0
+float tf2botTuneHumanSpeed = 0.0
+
+array<string> tf2botPilotPrimaryDeck = []
+string tf2botAWallSuitRef = ""
+bool tf2botSuitProbed = false
+array<string> tf2botUsedPilotSignatures = []
+array<int> tf2botTitanOrder = []
+int tf2botLoadoutAssigned = 0
+
+void function TF2BOT_OfflineShuffleInts( array<int> values )
+{
+	for ( int i = values.len() - 1; i > 0; i-- )
+	{
+		int swap = RandomInt( i + 1 )
+		int value = values[i]
+		values[i] = values[swap]
+		values[swap] = value
+	}
+}
+
+void function TF2BOT_OfflineShuffleStrings( array<string> values )
+{
+	for ( int i = values.len() - 1; i > 0; i-- )
+	{
+		int swap = RandomInt( i + 1 )
+		string value = values[i]
+		values[i] = values[swap]
+		values[swap] = value
+	}
+}
+
+void function TF2BOT_OfflineResetLoadoutState()
+{
+	// Every match gets a fresh shuffle. The first 20 bots receive different
+	// primary weapons; secondary, sidearm, ordnance, passives, suit and titan
+	// are randomized independently, and a signature check prevents identical
+	// complete pilot loadouts even if replacement bots connect.
+	tf2botPilotPrimaryDeck = [
+		"mp_weapon_r97",
+		"mp_weapon_alternator_smg",
+		"mp_weapon_car",
+		"mp_weapon_hemlok_smg",
+		"mp_weapon_lmg",
+		"mp_weapon_lstar",
+		"mp_weapon_esaw",
+		"mp_weapon_rspn101",
+		"mp_weapon_vinson",
+		"mp_weapon_hemlok",
+		"mp_weapon_g2",
+		"mp_weapon_shotgun",
+		"mp_weapon_mastiff",
+		"mp_weapon_dmr",
+		"mp_weapon_doubletake",
+		"mp_weapon_sniper",
+		"mp_weapon_epg",
+		"mp_weapon_smr",
+		"mp_weapon_pulse_lmg",
+		"mp_weapon_softball"
+	]
+	TF2BOT_OfflineShuffleStrings( tf2botPilotPrimaryDeck )
+
+	tf2botUsedPilotSignatures = []
+	tf2botPrimaryByIndex = []
+	tf2botLoadoutAssigned = 0
+	tf2botTitanOrder = []
+	for ( int i = 0; i < 7; i++ )
+		tf2botTitanOrder.append( i )
+	TF2BOT_OfflineShuffleInts( tf2botTitanOrder )
+}
+
+void function TF2BOT_OfflineDelayedBots_AfterMapSpawn()
+{
+	// 每张图重置一次 (回调列表按图重建), 避免重复注册 Assert / 第二张图丢回调
+	tf2botCallbacksRegistered = false
+	thread TF2BOT_OfflineDelayedBots_Enable()
+}
+
+void function TF2BOT_OfflineDelayedBots_Enable()
+{
+	// Never enable the bot manager in mp_lobby; the manual lobby mod handles
+	// pre-spawning room bots there. The game also removes those fake clients
+	// when the private match changes levels.
+	if ( GetMapName() == "mp_lobby" )
+		return
+
+	TF2BOT_OfflineResetLoadoutState()
+
+	// Give every bot a unique, randomly generated pilot loadout and a random
+	// titan chassis. Each match reshuffles the pools.
+	AddCallback_OnClientConnected( TF2BOT_OfflineAssignBotLoadout )
+
+	// v4.18 (参考包 v4.7) 真人 MVP 采样探针 (ConVar tf2bot_mvp_probe 关着时零开销; 每图换代 epoch 防重复线程)
+	TF2BOT_MvpProbe_Init()
+
+	// Sharper aim: raise the target-speed threshold where bp-ort adds random aim error.
+	SetConVarInt( "bot_aim_penalty_speed", TF2BOT_AIM_PENALTY_SPEED )
+
+	// Keep bp-ort from auto-spawning bots while the map is loading. For FFA
+	// modes we need to spawn bots ourselves with valid FFA team ids.
+	SetConVarInt( "bot_manager_enabled", 0 )
+
+	int targetPlayers = TF2BOT_DELAYED_TARGET_PLAYERS
+	// v3.9.5: 竞技场(1v1 Coliseum) 只留 2 人, 不能塞 16 个
+	if ( GAMETYPE == "coliseum" || GetMapName() == "mp_coliseum" || GetMapName() == "mp_coliseum_column" )
+		targetPlayers = 2
+	int maxPlayers = GetCurrentPlaylistVarInt( "max_players", 0 )
+	int maxTeams = GetCurrentPlaylistVarInt( "max_teams", 2 )
+	if ( maxPlayers > 1 && targetPlayers > maxPlayers )
+		targetPlayers = maxPlayers
+	if ( maxTeams > 2 && targetPlayers > maxTeams )
+		targetPlayers = maxTeams
+	SetConVarInt( "bot_manager_target", targetPlayers )
+
+	// Let objective modes use the dedicated bp-ort command types where the
+	// plugin provides them: CTF/RAID = 9, "cp" = 10, "hh" = 8, everything else
+	// falls back to the normal 6 combat type.
+	int modeCmdType = TF2BOT_OfflineModeCmdType()
+	SetConVarInt( "bot_cmds_type", modeCmdType )
+	// v3.5: 边境防御(FD) 让 DLL 也去打 AI 波次 (npc_titan/grunt/...)
+	if ( GAMETYPE == "fd" )
+		SetConVarInt( "tf2bot_pve_targets", 1 )
+	else
+		SetConVarInt( "tf2bot_pve_targets", 0 )
+	printt( "TF2BOT delayed bots: mode command type", modeCmdType, GAMETYPE )
+
+	// v3.9.5: 按地图装载预烘焙勾爪锚点 (21 张图, 见 ~/work/tf2bot-tune/map_routes_*.json)
+	tf2botBakedAnchors = []
+	switch ( GetMapName() )
+	{
+		case "mp_angel_city":
+			tf2botBakedAnchors = [ Vector( -1136.9, 1917.8, 447.2 ), Vector( -10376.5, -3515.7, 150.6 ), Vector( 2657.0, -6221.7, -39.4 ), Vector( 3262.5, 7067.1, 740.4 ), Vector( -4115.2, 7743.2, 753.8 ), Vector( -3473.8, -4131.3, 123.4 ), Vector( -6776.8, 890.7, 107.2 ), Vector( 3950.0, -604.0, 500.2 ), Vector( 64.7, -2083.4, 106.9 ), Vector( -558.1, 6022.8, 556.7 ), Vector( 2700.7, 3096.4, 106.2 ), Vector( -4301.2, 3812.5, 40.7 ), Vector( -3581.7, -552.8, 161.3 ), Vector( -586.1, -6069.5, 242.0 ), Vector( 2684.4, -3293.5, -20.2 ), Vector( -8785.0, -1197.3, 155.8 ), Vector( 1468.4, 620.5, 702.0 ), Vector( -5909.8, -1440.8, 168.0 ), Vector( 418.3, 3694.1, 108.5 ), Vector( -2970.3, 5709.4, 727.5 ), Vector( -3758.5, 1656.5, 118.6 ), Vector( 2042.1, 5210.3, 738.2 ), Vector( -1796.9, 7818.6, 1201.3 ), Vector( -1246.8, -238.2, 289.6 ) ]
+			break
+		case "mp_black_water_canal":
+			tf2botBakedAnchors = [ Vector( 1639.3, -2985.8, 152.7 ), Vector( -2634.6, 6882.9, 2945.8 ), Vector( 4253.2, 4459.1, 899.6 ), Vector( 2987.9, -9208.9, 933.6 ), Vector( -3108.3, 958.7, 753.1 ), Vector( 6819.9, -3873.3, 1436.4 ), Vector( -2526.3, -4814.9, 876.5 ), Vector( 4450.8, 0.5, 1290.6 ), Vector( 332.9, 4374.3, 1526.4 ), Vector( -243.6, -7497.3, 999.4 ), Vector( 5995.6, -7423.2, 1024.6 ), Vector( 2948.1, -5836.8, -12.0 ), Vector( -1553.8, -1886.4, 318.8 ), Vector( -2770.8, 3919.2, 1045.9 ), Vector( 4360.0, -2833.3, 126.1 ), Vector( 2032.6, 6212.4, 2849.1 ), Vector( 3356.5, 2068.4, 1177.9 ), Vector( -320.2, -4191.9, 176.7 ), Vector( 4909.9, -5771.7, 316.0 ), Vector( 1601.4, -7772.4, 723.0 ), Vector( 6024.0, -1996.3, 1072.7 ), Vector( 2470.7, 4421.1, 1258.0 ), Vector( 413.2, -5847.9, 1033.2 ), Vector( 3615.1, -7570.5, 989.9 ) ]
+			break
+		case "mp_colony02":
+			tf2botBakedAnchors = [ Vector( -1316.6, 957.0, 55.1 ), Vector( 15237.6, 15231.2, -320.0 ), Vector( -15524.4, -15526.7, -320.0 ), Vector( 6022.8, -8983.7, 57.3 ), Vector( -9685.9, 9820.1, -439.3 ), Vector( 4908.3, 10406.3, -87.5 ), Vector( -6396.3, -9024.4, 534.5 ), Vector( -10447.9, -719.2, -71.1 ), Vector( 6017.2, -1185.9, -21.7 ), Vector( -2343.9, 8602.9, -117.6 ), Vector( -87.7, -5967.8, 364.3 ), Vector( -6804.4, 4284.2, -32.0 ), Vector( 11007.3, 10903.8, -320.0 ), Vector( 3606.6, 4420.8, 17.7 ), Vector( -5319.5, -3359.9, 303.8 ), Vector( -11446.2, -11593.7, -320.0 ), Vector( -9948.1, -5467.1, 101.1 ), Vector( 4078.0, -5032.7, 526.1 ), Vector( 7216.9, 7005.6, -320.0 ), Vector( -437.5, 4941.5, -58.3 ), Vector( 1807.1, -1644.9, 282.4 ), Vector( -5363.5, 503.5, 204.4 ), Vector( 1834.0, 8067.1, -99.0 ), Vector( -2569.2, -9023.9, 235.7 ) ]
+			break
+		case "mp_complex3":
+			tf2botBakedAnchors = [ Vector( -1377.1, 2298.7, 541.0 ), Vector( -9736.3, -4308.3, 516.4 ), Vector( 6869.8, 8002.5, 1330.1 ), Vector( -2096.8, 12007.6, 608.4 ), Vector( -2281.8, -4954.0, 2766.8 ), Vector( 4643.6, 2573.1, 3778.0 ), Vector( -5017.8, 6880.1, 608.4 ), Vector( -7181.5, 834.4, 1731.5 ), Vector( 1229.1, 7517.5, -197.5 ), Vector( 2383.6, -2337.0, 4700.6 ), Vector( -3590.1, -1083.7, 1689.2 ), Vector( 2077.2, 11228.4, 552.0 ), Vector( -5977.5, -4066.2, 1291.5 ), Vector( 1640.3, 4094.5, 608.4 ), Vector( -1964.5, 8142.7, -451.2 ), Vector( 1726.4, 808.7, 3715.2 ), Vector( -4531.4, 10028.2, 608.4 ), Vector( 4056.4, 6200.9, 1869.9 ), Vector( -710.1, -2214.7, 932.6 ), Vector( -2578.0, 5039.5, -309.4 ), Vector( -9197.1, -1393.9, 1873.2 ), Vector( 3487.0, 8902.7, 512.4 ), Vector( -6150.9, -1530.0, 1233.2 ), Vector( 6445.4, 5362.4, 3762.8 ) ]
+			break
+		case "mp_crashsite3":
+			tf2botBakedAnchors = [ Vector( -4142.0, -1335.4, 2119.1 ), Vector( 1663.8, 2441.1, 619.8 ), Vector( -10562.3, -3739.2, 1056.0 ), Vector( -5976.3, -6133.2, 3820.5 ), Vector( -10127.8, 722.1, 1056.0 ), Vector( -5491.4, 2619.9, 1824.0 ), Vector( 29.0, -1416.7, 802.2 ), Vector( -2164.8, -4527.3, 644.1 ), Vector( -1976.4, 1628.1, 1598.2 ), Vector( -7570.8, -1828.3, 1042.9 ), Vector( -5525.8, -3542.8, 2702.0 ), Vector( -7601.3, 690.1, 1992.6 ), Vector( 2016.1, 12.8, 1824.0 ), Vector( -10891.1, -1466.1, 1222.7 ), Vector( -4144.5, 869.1, 1141.1 ), Vector( -1940.3, -2318.4, 1102.4 ), Vector( 15.6, 798.5, 1570.6 ), Vector( -2352.9, -348.2, 1218.4 ), Vector( -5977.0, -516.2, 1143.7 ), Vector( -8558.4, -3629.2, 896.1 ), Vector( -3556.4, -3243.7, -172.0 ), Vector( -7056.3, -4659.9, 1384.9 ), Vector( -553.8, -3450.2, 1648.0 ), Vector( -9089.1, -979.2, 1038.6 ) ]
+			break
+		case "mp_drydock":
+			tf2botBakedAnchors = [ Vector( -50.4, -1393.4, 425.3 ), Vector( -5809.6, 8302.4, 3392.5 ), Vector( 5869.5, -9270.0, -68.2 ), Vector( -7233.3, -7847.3, 1074.0 ), Vector( 3820.5, 7412.7, 95.6 ), Vector( 8719.9, -1330.9, 1472.0 ), Vector( -7114.1, 844.4, 3581.2 ), Vector( -764.6, -10263.5, 1043.4 ), Vector( -2179.6, 3899.3, 71.6 ), Vector( 4492.2, 2057.0, -314.9 ), Vector( 4284.6, -4375.0, -103.4 ), Vector( -4716.4, -3526.9, 2866.8 ), Vector( -596.3, -5765.7, 133.2 ), Vector( -5992.6, 4488.3, 3080.3 ), Vector( 8232.5, 2642.5, 2233.2 ), Vector( 1602.5, 4399.8, 165.3 ), Vector( 2468.6, -7800.0, 280.6 ), Vector( -3334.6, 259.2, 2239.1 ), Vector( -3599.8, -7794.7, 1139.3 ), Vector( 3240.5, -1192.4, -77.2 ), Vector( 80.8, 1738.9, 1299.3 ), Vector( -3149.4, 6767.3, 3018.7 ), Vector( 5934.0, -2026.6, 125.5 ), Vector( 1627.6, -3594.1, 355.4 ) ]
+			break
+		case "mp_eden":
+			tf2botBakedAnchors = [ Vector( 1628.1, -534.1, 205.6 ), Vector( 13717.5, -6032.8, -269.5 ), Vector( -712.2, -12867.6, -347.7 ), Vector( -10641.2, -1484.6, 237.3 ), Vector( 11430.3, 6122.6, 2789.9 ), Vector( -5030.6, 5577.8, 327.9 ), Vector( 5635.1, -7785.8, 370.1 ), Vector( -4307.9, -5983.2, 1000.0 ), Vector( 4236.6, 6069.5, 1415.3 ), Vector( 8825.2, -907.8, -79.5 ), Vector( -4807.3, -197.9, 0.5 ), Vector( 826.4, -5998.4, -164.8 ), Vector( -351.0, 4050.3, 922.8 ), Vector( 7832.9, 3541.0, 448.9 ), Vector( 7607.2, 8709.2, 2792.5 ), Vector( 4419.5, -3655.3, -36.7 ), Vector( 8432.3, -4915.1, 14.8 ), Vector( -1737.1, -2960.9, 100.8 ), Vector( -1833.0, -9052.7, -213.4 ), Vector( -8961.6, -5036.2, -22.1 ), Vector( -7577.8, 2550.5, 797.6 ), Vector( 12063.4, 2331.7, 513.7 ), Vector( 4202.0, 2283.7, 122.5 ), Vector( -1970.2, 7407.5, 748.3 ) ]
+			break
+		case "mp_forwardbase_kodai":
+			tf2botBakedAnchors = [ Vector( 315.7, 229.5, 990.2 ), Vector( -8038.5, -4859.4, 5176.7 ), Vector( -4993.7, 7601.7, 2924.9 ), Vector( 639.3, -6420.8, -999.4 ), Vector( 3850.6, 5839.1, -644.8 ), Vector( -6211.7, 1536.1, 4315.5 ), Vector( -3599.9, -2874.0, 912.4 ), Vector( -1119.3, 4871.6, 2263.6 ), Vector( 3991.5, -2241.8, -906.0 ), Vector( 3866.0, 1879.8, 789.3 ), Vector( -1719.2, 8402.4, 393.8 ), Vector( -4321.4, -6148.0, 2115.0 ), Vector( 90.2, -3186.3, 887.4 ), Vector( -6512.7, -1664.5, 3201.6 ), Vector( -4260.8, 3988.0, 1154.0 ), Vector( 891.3, 6983.4, 2474.8 ), Vector( 1232.4, 3150.8, 1080.3 ), Vector( -3789.5, 45.9, 3644.2 ), Vector( 3010.6, -4888.1, 363.2 ), Vector( -1754.5, -5565.1, 1304.5 ), Vector( -3152.9, 6042.6, 3153.6 ), Vector( -5618.9, -4038.4, 4759.7 ), Vector( -6561.0, 3874.8, 3247.3 ), Vector( 2807.5, -126.8, 949.4 ) ]
+			break
+		case "mp_glitch":
+			tf2botBakedAnchors = [ Vector( -751.0, -36.8, -751.8 ), Vector( 7508.5, 2850.9, 456.8 ), Vector( -8294.6, -1748.8, 480.0 ), Vector( 1615.1, 6039.5, 293.0 ), Vector( 4385.1, -3643.1, 518.3 ), Vector( -3537.0, -5752.9, 249.1 ), Vector( -4816.6, 4001.9, 498.6 ), Vector( 3210.2, 1809.6, 1024.5 ), Vector( 615.7, -5379.6, 512.0 ), Vector( -4381.7, -1700.1, 807.3 ), Vector( 6903.5, -798.5, 480.0 ), Vector( -1188.9, 3606.6, 68.7 ), Vector( -7316.8, 1636.0, 461.9 ), Vector( 1512.5, -2324.7, 191.0 ), Vector( -1641.1, -3227.6, 588.2 ), Vector( 4669.8, 4561.8, 477.9 ), Vector( -6313.3, -4083.9, 474.4 ), Vector( -3707.7, 1355.0, 106.4 ), Vector( 3849.7, -938.6, 697.2 ), Vector( 699.5, 2021.4, 327.7 ), Vector( 5660.6, 1269.2, 478.3 ), Vector( -6233.8, -392.2, 474.8 ), Vector( 2501.9, 3962.0, 518.7 ), Vector( 1819.6, -0.9, 445.3 ) ]
+			break
+		case "mp_grave":
+			tf2botBakedAnchors = [ Vector( 1961.4, -3689.3, 2052.6 ), Vector( -10734.1, -12920.1, -3425.5 ), Vector( 14676.3, -12833.1, -3352.6 ), Vector( -10434.3, 4417.1, 2207.3 ), Vector( 12622.1, 3371.9, 2276.3 ), Vector( -1568.6, 4480.7, -854.3 ), Vector( -10437.9, -4238.0, -578.7 ), Vector( -3770.6, -9174.9, 2254.5 ), Vector( 7803.5, -8962.1, -400.5 ), Vector( 8495.8, -1986.8, 2429.1 ), Vector( 2251.4, 1326.4, 819.8 ), Vector( -10670.2, -8597.6, -2017.2 ), Vector( -10503.8, 78.5, -1959.0 ), Vector( -2202.5, -4711.0, 1978.9 ), Vector( 5814.7, -5393.6, 2399.4 ), Vector( -4705.8, 6956.7, -2105.2 ), Vector( 11227.2, -10900.6, -1878.8 ), Vector( -7179.7, -11100.9, 2261.4 ), Vector( 5018.7, -1038.7, 2026.8 ), Vector( 9540.4, 1436.5, 2286.3 ), Vector( 443.5, -6725.9, 2339.1 ), Vector( -860.0, 1396.9, -305.2 ), Vector( 11405.5, -2926.9, 1941.9 ), Vector( 654.6, -1040.7, 548.1 ) ]
+			break
+		case "mp_homestead":
+			tf2botBakedAnchors = [ Vector( 29.4, -2782.6, 765.2 ), Vector( 5838.3, 3888.4, 764.7 ), Vector( -6742.9, -7527.3, 2380.6 ), Vector( 7078.7, -3483.2, 327.3 ), Vector( -3115.1, 2261.4, 178.3 ), Vector( -5684.4, -2307.6, 314.0 ), Vector( 1587.9, 1975.0, 120.7 ), Vector( 2594.6, -6341.4, 1093.8 ), Vector( -2316.4, -6447.8, 591.7 ), Vector( 5189.7, 55.2, -11.3 ), Vector( 3721.6, -2943.0, 102.6 ), Vector( -2980.7, -2968.5, 1107.1 ), Vector( -5397.0, -5051.5, 1843.6 ), Vector( 2017.4, -691.6, 135.3 ), Vector( 5065.1, -5562.6, 1394.5 ), Vector( -734.5, 1147.5, -36.2 ), Vector( 125.9, -6410.7, 526.7 ), Vector( 3800.7, 2772.2, 271.6 ), Vector( -3677.0, 83.4, 213.1 ), Vector( 2165.5, -4270.5, 212.3 ), Vector( -4376.4, -6814.5, 1372.8 ), Vector( 5615.4, -2217.9, -317.6 ), Vector( -3349.4, -4799.0, 309.4 ), Vector( 72.5, -4606.1, -86.4 ) ]
+			break
+		case "mp_lf_deck":
+			tf2botBakedAnchors = [ Vector( 207.0, 194.0, 560.6 ), Vector( 1412.3, -2054.6, 647.0 ), Vector( -918.2, 2449.6, 635.1 ), Vector( -953.5, -1965.6, 612.0 ), Vector( 1291.7, 2225.1, 415.4 ), Vector( 1440.7, -618.3, 628.0 ), Vector( -964.4, 1013.7, 598.8 ), Vector( -974.6, -572.7, 546.8 ), Vector( 1381.2, 872.4, 326.1 ), Vector( 210.3, 1409.1, 559.3 ), Vector( 34.3, -1348.9, 180.8 ), Vector( 209.8, 2489.9, 444.0 ), Vector( 903.2, -1375.6, 666.1 ), Vector( 613.8, -523.6, 10.4 ), Vector( -554.9, 1677.2, 526.5 ), Vector( -970.1, 199.6, 97.7 ), Vector( 1022.1, 200.8, 656.1 ), Vector( -136.2, -583.6, 234.5 ), Vector( 433.3, -1965.8, 9.6 ), Vector( -375.3, 604.3, 656.0 ), Vector( 885.2, 1627.2, 557.7 ), Vector( 660.3, 740.3, 325.0 ), Vector( -604.3, -1377.4, 510.3 ), Vector( -385.7, 13.8, 4.3 ) ]
+			break
+		case "mp_lf_meadow":
+			tf2botBakedAnchors = [ Vector( -197.1, -22.3, 72.9 ), Vector( -1038.7, 2133.8, 53.9 ), Vector( -610.8, -1714.6, 18.2 ), Vector( 1261.5, 836.6, 214.6 ), Vector( 861.6, -1021.9, 20.8 ), Vector( -993.3, 840.4, 59.8 ), Vector( 6.4, 1664.6, 27.9 ), Vector( -1000.8, -720.1, 51.9 ), Vector( 834.8, 40.3, -27.2 ), Vector( -115.8, -913.2, 115.6 ), Vector( 212.5, 706.1, 223.3 ), Vector( -741.2, 1471.5, -6.5 ), Vector( -860.7, 37.1, 41.2 ), Vector( 428.0, -550.2, 131.4 ), Vector( -410.4, 864.0, -22.4 ), Vector( -703.4, -1184.9, 34.5 ), Vector( -531.4, 2050.5, -166.8 ), Vector( 310.3, -6.2, 295.5 ), Vector( 786.5, 887.0, 57.2 ), Vector( 207.7, 1144.0, 192.8 ), Vector( 857.0, -493.9, 77.1 ), Vector( -97.1, -425.7, 101.1 ), Vector( -462.7, -692.3, 17.4 ), Vector( -787.9, -374.8, 33.5 ) ]
+			break
+		case "mp_lf_stacks":
+			tf2botBakedAnchors = [ Vector( 211.3, 15.9, 658.7 ), Vector( 1443.8, 2412.6, 573.4 ), Vector( 1431.1, -2156.2, -64.0 ), Vector( -899.6, 2103.1, 609.8 ), Vector( -912.8, -2155.9, -64.0 ), Vector( 1448.8, 812.9, -0.4 ), Vector( 1448.9, -748.5, 0.0 ), Vector( -981.0, 740.6, 556.7 ), Vector( 230.4, 1408.5, -2.0 ), Vector( -850.5, -754.9, 648.0 ), Vector( 208.4, -1699.3, 667.4 ), Vector( 438.8, 2448.1, 285.3 ), Vector( 507.0, -792.7, -2.0 ), Vector( 1047.0, 1654.3, 565.3 ), Vector( -591.4, 44.8, 602.9 ), Vector( 1425.8, 8.6, 520.3 ), Vector( -544.4, -1514.8, 665.2 ), Vector( 1102.4, -1504.7, 474.7 ), Vector( 625.9, 607.0, 520.0 ), Vector( -190.1, 1995.3, -2.0 ), Vector( -331.0, 998.2, 97.1 ), Vector( -188.0, -570.7, 658.5 ), Vector( 810.9, -257.2, 566.6 ), Vector( 618.7, -2157.9, -64.0 ) ]
+			break
+		case "mp_lf_township":
+			tf2botBakedAnchors = [ Vector( 152.0, 378.0, 289.3 ), Vector( -1080.1, -2085.4, -127.3 ), Vector( 1453.1, -1998.8, 606.8 ), Vector( 1411.9, 2448.7, 644.5 ), Vector( -952.8, 2407.7, 607.9 ), Vector( 21.1, -1098.9, 381.6 ), Vector( 1478.0, 1018.3, 608.0 ), Vector( 1345.3, -581.1, 651.9 ), Vector( 258.8, 1773.0, 143.0 ), Vector( -937.0, 1062.5, 468.9 ), Vector( -969.0, -294.9, 513.1 ), Vector( 117.6, -2028.8, 289.9 ), Vector( 1056.5, 243.8, 424.9 ), Vector( 475.4, -386.7, 388.8 ), Vector( -787.4, -1205.9, 520.3 ), Vector( 1015.7, -1293.3, 573.4 ), Vector( 36.6, 2518.1, 440.0 ), Vector( 1010.2, 1775.9, -114.4 ), Vector( 650.3, 1142.5, -115.0 ), Vector( -460.9, 1753.9, 413.2 ), Vector( -253.1, -211.2, -104.1 ), Vector( -565.0, 491.1, 668.0 ), Vector( -121.1, 999.2, -23.2 ), Vector( 668.3, 2331.0, 652.0 ) ]
+			break
+		case "mp_lf_traffic":
+			tf2botBakedAnchors = [ Vector( 63.6, 52.6, 610.0 ), Vector( 1217.5, 2435.0, 16.0 ), Vector( 1184.2, -2007.7, 108.6 ), Vector( -963.0, 2167.6, 510.2 ), Vector( -928.2, -2025.0, 624.4 ), Vector( 1485.3, 689.5, 110.8 ), Vector( 1412.0, -659.9, 471.3 ), Vector( 285.9, 1549.9, 668.0 ), Vector( -975.9, -619.9, 64.0 ), Vector( -972.3, 698.5, 103.5 ), Vector( 286.0, -1102.2, 474.2 ), Vector( 204.5, -2097.5, 440.0 ), Vector( 34.5, 2499.6, 440.0 ), Vector( 1232.7, 1577.3, 668.0 ), Vector( -560.0, -1325.3, 479.6 ), Vector( -164.8, 916.7, 244.1 ), Vector( 656.9, 874.0, 279.7 ), Vector( -581.5, 1550.2, 668.0 ), Vector( 1006.9, -1244.7, 477.6 ), Vector( 735.6, -568.7, 385.1 ), Vector( -344.7, -478.6, 128.0 ), Vector( -972.9, 20.3, 108.3 ), Vector( 740.1, 2001.0, 64.7 ), Vector( 1276.0, 152.3, 235.9 ) ]
+			break
+		case "mp_lf_uma":
+			tf2botBakedAnchors = [ Vector( 59.7, 205.3, 559.2 ), Vector( 1414.4, -2084.4, -115.0 ), Vector( 1361.9, 2446.2, 660.8 ), Vector( -956.2, -2001.9, 608.0 ), Vector( -935.2, 2444.1, 619.8 ), Vector( 1411.6, -557.3, 19.7 ), Vector( 1447.9, 972.6, -23.6 ), Vector( 283.6, 1642.2, 649.9 ), Vector( 274.1, -1270.1, 245.8 ), Vector( -966.6, -693.8, 66.5 ), Vector( -847.8, 1061.6, 648.0 ), Vector( -975.6, 204.3, 502.9 ), Vector( 54.5, 2432.6, 668.0 ), Vector( 825.8, 477.7, 655.9 ), Vector( 644.5, -557.5, 652.0 ), Vector( -163.1, -511.6, 381.5 ), Vector( 328.6, -2015.9, 603.3 ), Vector( 1005.2, -1413.9, -86.3 ), Vector( -568.9, -1370.6, 664.5 ), Vector( -568.5, 1738.5, 529.5 ), Vector( 1227.8, 1733.7, 548.0 ), Vector( 241.8, 881.6, 571.4 ), Vector( 824.6, 1233.5, 561.6 ), Vector( 1408.2, 72.1, 554.9 ) ]
+			break
+		case "mp_relic02":
+			tf2botBakedAnchors = [ Vector( 501.7, -6188.0, 1162.1 ), Vector( -9362.0, 1204.6, -939.2 ), Vector( 10240.1, -12690.8, -355.6 ), Vector( -10224.5, -9720.8, 1212.4 ), Vector( 9658.5, -1040.8, -1210.9 ), Vector( -2155.5, -14803.0, 98.1 ), Vector( -5916.2, -4757.5, 2344.6 ), Vector( -583.2, 161.3, 797.7 ), Vector( 6877.0, -7206.7, 1393.3 ), Vector( 3004.3, -11842.1, 423.9 ), Vector( 4254.9, -2398.3, 44.3 ), Vector( -4936.4, -9952.9, 1611.2 ), Vector( -10677.7, -3149.5, 755.5 ), Vector( 11217.3, -7992.1, -498.3 ), Vector( -4978.5, -122.6, -2611.4 ), Vector( -946.1, -10796.1, -11.9 ), Vector( 6776.3, -11117.2, 36.8 ), Vector( -2350.1, -3770.9, 1298.5 ), Vector( 9936.6, -4628.6, 854.3 ), Vector( 3489.9, -8059.1, 1166.0 ), Vector( -2809.0, -7335.0, 1386.1 ), Vector( -7495.7, -7796.8, 1115.2 ), Vector( -10765.5, -6486.1, 1398.8 ), Vector( 832.4, -2931.6, 532.6 ) ]
+			break
+		case "mp_rise":
+			tf2botBakedAnchors = [ Vector( -956.1, 828.1, 1335.2 ), Vector( -8513.5, -1459.4, 904.0 ), Vector( 2651.7, 6585.8, 1662.0 ), Vector( 4626.7, 1277.0, 80.5 ), Vector( -4192.2, -2001.0, 662.2 ), Vector( 2015.9, -1101.2, 259.6 ), Vector( 1645.0, 2982.0, 340.6 ), Vector( -4176.9, 1308.6, 1384.9 ), Vector( -1173.5, -1952.0, 548.7 ), Vector( -6759.7, 427.4, 528.4 ), Vector( 3800.7, 3816.5, 995.3 ), Vector( -6351.6, -2041.7, 544.0 ), Vector( -2706.8, -388.2, 844.5 ), Vector( 2472.5, 957.9, 563.8 ), Vector( 201.3, -649.2, 538.8 ), Vector( 1685.8, 4834.7, 1311.5 ), Vector( -5180.1, -385.1, 1232.0 ), Vector( 672.8, 1521.0, 151.7 ), Vector( -2379.7, 1814.9, 70.5 ), Vector( 3805.2, -179.5, 979.3 ), Vector( 3231.1, 2317.1, 30.3 ), Vector( -2755.2, -1873.5, 387.8 ), Vector( -634.6, 2170.2, 714.4 ), Vector( -1360.3, -475.8, 211.1 ) ]
+			break
+		case "mp_thaw":
+			tf2botBakedAnchors = [ Vector( 1412.4, -2191.1, -387.5 ), Vector( -6076.5, -4105.7, -1098.0 ), Vector( 1252.6, 5414.8, 1009.8 ), Vector( 6630.5, 1359.1, -746.5 ), Vector( -232.1, -8280.8, -1224.9 ), Vector( 6684.9, -4739.7, -677.2 ), Vector( -2752.2, 834.4, 762.8 ), Vector( -2033.0, -4064.8, -239.2 ), Vector( 2955.7, -5918.7, -501.8 ), Vector( 2229.6, 1678.3, 145.8 ), Vector( 4803.8, -1634.0, -1217.3 ), Vector( -5618.8, -760.3, -671.7 ), Vector( -3151.4, -6996.2, -1547.3 ), Vector( 207.8, -5553.6, 321.2 ), Vector( -180.9, 414.6, 83.9 ), Vector( -3171.6, -1777.1, -96.7 ), Vector( 4402.6, -4020.4, -817.3 ), Vector( 7096.9, -967.1, -999.9 ), Vector( 2180.7, -8109.7, -1134.8 ), Vector( 4300.0, 672.9, -141.0 ), Vector( 5294.8, -6533.3, -1010.1 ), Vector( 614.6, 3392.7, 997.7 ), Vector( 2784.2, 3654.8, 391.7 ), Vector( 2640.5, -490.2, -103.8 ) ]
+			break
+		case "mp_wargames":
+			tf2botBakedAnchors = [ Vector( -976.0, 249.8, 951.2 ), Vector( 2816.9, 3300.8, 148.2 ), Vector( -5423.7, 1898.3, -128.0 ), Vector( 3363.5, -1279.5, -120.7 ), Vector( -2939.4, -3613.3, 160.0 ), Vector( -2175.8, 3855.0, 160.0 ), Vector( 628.3, -3646.9, 160.0 ), Vector( -5318.9, -1358.9, 160.0 ), Vector( 1602.9, 827.6, 151.8 ), Vector( 262.2, 3178.3, 157.5 ), Vector( -3479.5, 243.2, -122.1 ), Vector( -1090.3, -2055.7, 243.4 ), Vector( 1387.5, -1319.9, 27.1 ), Vector( -2357.8, 1860.3, 106.0 ), Vector( 3609.5, 1577.8, 153.2 ), Vector( -3084.4, -1600.8, -27.7 ), Vector( -3827.6, 3488.7, 147.3 ), Vector( -5423.2, 287.8, 146.8 ), Vector( 72.6, 1459.4, 150.5 ), Vector( -1187.2, -3632.2, 160.0 ), Vector( -3931.0, 1673.8, -157.0 ), Vector( 1604.9, 2314.6, -33.4 ), Vector( 444.5, -189.6, -111.0 ), Vector( 2818.0, 62.7, 150.7 ) ]
+			break
+	}
+
+	// Wait for the map intro to finish. ClassicMP_OnIntroFinished sets the
+	// game state to Playing, so enabling bots at this point keeps loadout
+	// initialization out of the intro sequence.
+	float deadline = Time() + 90.0
+	while ( GetGameState() < eGameState.Playing && Time() < deadline )
+		WaitFrame()
+
+	if ( GetGameState() < eGameState.Playing )
+	{
+		print( "TF2BOT delayed bots: timeout waiting for Playing state" )
+		return
+	}
+
+	print( "TF2BOT delayed bots: match playing, preparing bots" )
+	// [static-only 2026-12-26] 动态探针已全部关闭（改走静态 .bsp 提取）:
+	// TF2BOT_DumpMovementPhysics()
+	// thread TF2BOT_ProbeMap3D_AfterDelay()
+
+	if ( maxTeams > 2 )
+	{
+		// TFFA, Amped Killrace, Gun Game, etc. assign unique teams starting at
+		// team 7 in Northstar. bp-ort's automatic FFA picker currently uses
+		// teams 3..6, which the game rejects ("Unsupported team N") and can
+		// crash. Use bp-ort's bot_spawn console command with an explicit team
+		// so the fake client is created with a valid team from the start.
+		int spawned = TF2BOT_OfflineDelayedBots_SpawnFfaBots( targetPlayers, maxTeams )
+		printt( "TF2BOT FFA bots: spawned/target", spawned, targetPlayers )
+
+		// Do not let bp-ort add replacement bots on invalid teams if one of
+		// our fake clients disconnects. The target is reset on every map load.
+		SetConVarInt( "bot_manager_target", 1 )
+		SetConVarInt( "bot_cmds_type", 6 )
+	}
+	else if ( GAMETYPE == "tdm" )
+	{
+		// TDM intro bots were frozen with bot_cmds_type 0.
+		SetConVarInt( "bot_cmds_type", 6 )
+	}
+
+	// v4.4: intro 脚本在无 intro 的小图 (LF/coliseum/crashsite3) 会跳过预刷 -> 这里在 Playing 直接补 bot
+	if ( maxTeams <= 2 )
+	{
+		array<entity> nowPlayers = GetPlayerArray()
+		int missingNow = targetPlayers - nowPlayers.len()
+		if ( missingNow > 0 )
+		{
+			int imcNow = 0
+			int milNow = 0
+			foreach ( entity np in nowPlayers )
+			{
+				if ( np.GetTeam() == TEAM_IMC )
+					imcNow++
+				else if ( np.GetTeam() == TEAM_MILITIA )
+					milNow++
+			}
+			for ( int li = 0; li < missingNow; li++ )
+			{
+				int lateTeam = ( imcNow <= milNow ) ? TEAM_IMC : TEAM_MILITIA
+				if ( GAMETYPE == "fd" )
+					lateTeam = TEAM_MILITIA
+				// v4.8 抓迷藏: IMC=seeker 只占 1/6 (至少 1 个), 其余全 hider(MILITIA)
+				if ( GAMETYPE == "hs" )
+				{
+					int wantedSeekers = int( max( 1, targetPlayers / 6 ) )
+					lateTeam = ( imcNow < wantedSeekers ) ? TEAM_IMC : TEAM_MILITIA
+				}
+				string lateName = TF2BOT_DelayedNextName()
+				ServerCommand( "bot_spawn " + lateName + " " + lateTeam )
+				if ( lateTeam == TEAM_IMC )
+					imcNow++
+				else
+					milNow++
+				Wait( 0.2 )
+			}
+			printt( "TF2BOT delayed bots: late-spawned bots for no-intro map", missingNow, GetMapName(), GAMETYPE )
+		}
+	}
+
+	SetConVarInt( "bot_manager_enabled", 1 )
+	if ( !tf2botCallbacksRegistered )
+	{
+		tf2botCallbacksRegistered = true
+		AddCallback_OnPlayerKilled( TF2BOT_OfflineOnPlayerKilled )
+		AddDamageCallback( "player", TF2BOT_OfflineOnPlayerDamaged )
+		AddCallback_OnTitanDoomed( TF2BOT_OfflineOnTitanDoomed )
+	}
+	thread TF2BOT_OfflineTitanHunters_Run()
+
+	// v3.5: FD 走 normal combat sim 6 + DLL 侧 npc 目标, 不再用没人实现的 sim 24 守矿循环
+}
+
+void function TF2BOT_OfflineFDDefend()
+{
+	while ( true )
+	{
+		if ( GAMETYPE != "fd" )
+			return
+
+		vector hpos = < 0, 0, 0 >
+		var root = getroottable()
+		if ( root.rawin( "fd_harvester" ) )
+		{
+			var fdHarvesterData = root["fd_harvester"]
+			if ( fdHarvesterData != null && fdHarvesterData.harvester != null && IsValid( fdHarvesterData.harvester ) )
+				hpos = expect vector( fdHarvesterData.harvester.GetOrigin() )
+		}
+
+		foreach ( entity player in GetPlayerArray() )
+		{
+			if ( !player.IsBot() )
+				continue
+			BotSetSimulationType( player, 6 )
+			BotSetTargetPos( player, hpos )
+		}
+		Wait( 0.5 )
+	}
+}
+
+int function TF2BOT_OfflineDelayedBots_SpawnFfaBots( int targetPlayers, int maxTeams )
+{
+	array<entity> players = GetPlayerArray()
+	int missing = targetPlayers - players.len()
+	if ( missing <= 0 )
+		return 0
+
+	int usedMask = 0
+	foreach ( entity player in players )
+	{
+		int team = player.GetTeam()
+		if ( team >= 0 && team < 31 )
+			usedMask = usedMask | ( 1 << team )
+	}
+
+	int firstTeam = TF2BOT_FFA_TEAM_START
+	int lastTeam = firstTeam + maxTeams - 1
+	int nextTeam = firstTeam
+	int spawned = 0
+	int index = 1
+
+	for ( int i = 0; i < missing; i++ )
+	{
+		while ( nextTeam <= lastTeam && ( usedMask & ( 1 << nextTeam ) ) != 0 )
+			nextTeam++
+
+		if ( nextTeam > lastTeam )
+		{
+			print( "TF2BOT FFA bots: no free FFA team ids left" )
+			break
+		}
+
+		string botName = TF2BOT_DelayedNextName()
+		ServerCommand( "bot_spawn " + botName + " " + nextTeam )
+		usedMask = usedMask | ( 1 << nextTeam )
+		spawned++
+		print( "TF2BOT FFA bot spawn requested: " + botName + " (team " + nextTeam + ")" )
+
+		index++
+		Wait( 0.25 )
+	}
+
+	return spawned
+}
+
+void function TF2BOT_OfflineTitanHunters_Run()
+{
+	float deadline = Time() + 120.0
+	while ( GetGameState() < eGameState.Playing && Time() < deadline )
+		WaitFrame()
+
+	if ( GetGameState() < eGameState.Playing )
+		return
+
+	tf2botMovementState.lastPos = []
+	tf2botMovementState.stillSince = []
+	tf2botMovementState.jumpUntil = []
+	tf2botMovementState.slowPos = []
+	tf2botMovementState.slowSince = []
+	tf2botMovementState.mobilityUntil = []
+	tf2botMovementState.mobilityCooldown = []
+	for ( int i = 0; i < 64; i++ )
+	{
+		tf2botMovementState.lastPos.append( Vector( 0, 0, 0 ) )
+		tf2botMovementState.stillSince.append( -1.0 )
+		tf2botMovementState.jumpUntil.append( 0.0 )
+		tf2botMovementState.slowPos.append( Vector( 0, 0, 0 ) )
+		tf2botMovementState.slowSince.append( -1.0 )
+		tf2botMovementState.mobilityUntil.append( 0.0 )
+		tf2botMovementState.mobilityCooldown.append( 0.0 )
+	}
+
+	tf2botDmgAttacker = []
+	tf2botDmgUntil = []
+	for ( int di = 0; di < 64; di++ )
+	{
+		tf2botDmgAttacker.append( -1 )
+		tf2botDmgUntil.append( 0.0 )
+	}
+
+	tf2botKillState.revengeUntil = []
+	tf2botKillState.revengeTeam = []
+	tf2botKdKills = []
+	tf2botKdDeaths = []
+	tf2botKdNextReroll = []
+	for ( int kd = 0; kd < 64; kd++ )
+	{
+		tf2botKdKills.append( 0 )
+		tf2botKdDeaths.append( 0 )
+		tf2botKdNextReroll.append( 0.0 )
+	}
+	tf2botLastDeathPos = []
+	tf2botLastDeathTime = []
+	tf2botChatLastBot = []
+	tf2botSaidGg = false
+	for ( int lx = 0; lx < 64; lx++ )
+	{
+		tf2botLastDeathPos.append( Vector( 0, 0, 0 ) )
+		tf2botLastDeathTime.append( -999.0 )
+		tf2botChatLastBot.append( -999.0 )
+	}
+	for ( int ki = 0; ki < 64; ki++ )
+	{
+		tf2botKillState.revengeUntil.append( 0.0 )
+		tf2botKillState.revengeTeam.append( -1 )
+	}
+
+	tf2botRoleState.role = []
+	tf2botRoleState.roleUntil = []
+	tf2botRoleState.roleReroll = []
+	tf2botRoleState.roleFightUntil = []
+	tf2botRoleState.roleHoldUntil = []
+	tf2botRoleState.roleTarget = []
+	tf2botRoleState.roleWaypoint = []
+	tf2botRoleState.roleStageSince = []
+	tf2botRoleState.roleStage = []
+	tf2botRoleState.rolePos = []
+	tf2botRoleState.rolePosTime = []
+	for ( int i = 0; i < 64; i++ )
+	{
+		tf2botRoleState.role.append( TF2BOT_ROLE_NONE )
+		tf2botRoleState.roleUntil.append( 0.0 )
+		tf2botRoleState.roleReroll.append( 0.0 )
+		tf2botRoleState.roleFightUntil.append( 0.0 )
+		tf2botRoleState.roleHoldUntil.append( 0.0 )
+		tf2botRoleState.roleTarget.append( Vector( 0, 0, 0 ) )
+		tf2botRoleState.roleWaypoint.append( Vector( 0, 0, 0 ) )
+		tf2botRoleState.roleStageSince.append( 0.0 )
+		tf2botRoleState.roleStage.append( 0 )
+		tf2botRoleState.rolePos.append( Vector( 0, 0, 0 ) )
+		tf2botRoleState.rolePosTime.append( 0.0 )
+	}
+
+	int lastActive = -1
+	while ( true )
+	{
+		int active = TF2BOT_OfflineTitanHunters_Update()
+		if ( active != lastActive )
+		{
+			printt( "TF2BOT titan hunters active", active )
+			lastActive = active
+		}
+		Wait( 1.0 )
+	}
+}
+
+int function TF2BOT_OfflineTitanHunters_Update()
+{
+	array<entity> players = GetPlayerArray()
+	TF2BOT_OfflineRefreshAggroHints()
+	array<bool> selected = []
+	array<int> pickedByTeam = []
+	for ( int i = 0; i < 64; i++ )
+	{
+		selected.append( false )
+		pickedByTeam.append( 0 )
+	}
+
+	bool allowHunters = GetCurrentPlaylistVarInt( "max_teams", 2 ) <= 2
+	if ( allowHunters )
+	{
+		foreach ( entity bot in players )
+		{
+			if ( !bot.IsBot() || bot.IsTitan() )
+				continue
+			if ( bot.GetHealth() < TF2BOT_TITAN_HUNTER_MIN_HEALTH )
+				continue
+
+			int teamId = bot.GetTeam()
+			if ( teamId < 0 || teamId >= 64 )
+				continue
+			if ( pickedByTeam[ teamId ] >= TF2BOT_TITAN_HUNTERS_PER_TEAM )
+				continue
+			if ( !TF2BOT_OfflineTitanHunters_TeamHasEnemyTitan( players, teamId ) )
+				continue
+
+			int index = bot.GetPlayerIndex()
+			if ( index < 0 || index >= 64 || selected[ index ] )
+				continue
+			selected[ index ] = true
+			pickedByTeam[ teamId ]++
+		}
+	}
+
+	int active = 0
+	float now = Time()
+	foreach ( entity bot in players )
+	{
+		if ( !bot.IsBot() )
+		{
+			vector hv = bot.GetVelocity()
+			tf2botTuneHumanSpeed = Length( hv )
+			continue
+		}
+
+		int index = bot.GetPlayerIndex()
+		if ( index < 0 || index >= 64 )
+			continue
+
+		bool isPilot = !bot.IsTitan() && bot.GetHealth() > 0
+		// v3.9.5 死太惨(K/D < 0.45 且死 >=3 次) -> 换配装
+		if ( bot.IsBot() && index < tf2botKdKills.len() && now >= tf2botKdNextReroll[ index ] )
+		{
+			int kdK = tf2botKdKills[ index ]
+			int kdD = tf2botKdDeaths[ index ]
+			if ( kdD >= 3 && float( kdK ) / float( kdD ) < 0.45 )
+			{
+				tf2botKdNextReroll[ index ] = now + 45.0
+				TF2BOT_OfflineRerollLoadout( bot )
+			}
+		}
+		bool hunter = allowHunters && selected[ index ]
+		vector pos = bot.GetOrigin()
+
+		if ( !isPilot )
+		{
+			tf2botMovementState.lastPos[ index ] = pos
+			tf2botMovementState.stillSince[ index ] = now
+			tf2botMovementState.jumpUntil[ index ] = 0.0
+		}
+		else if ( tf2botMovementState.stillSince[ index ] < 0.0 )
+		{
+			tf2botMovementState.lastPos[ index ] = pos
+			tf2botMovementState.stillSince[ index ] = now
+		}
+		else if ( Distance( pos, tf2botMovementState.lastPos[ index ] ) > TF2BOT_STUCK_MOVE_DISTANCE )
+		{
+			tf2botMovementState.lastPos[ index ] = pos
+			tf2botMovementState.stillSince[ index ] = now
+		}
+		else if ( now - tf2botMovementState.stillSince[ index ] >= TF2BOT_STUCK_IDLE_SECONDS && now >= tf2botMovementState.jumpUntil[ index ] )
+		{
+			tf2botMovementState.jumpUntil[ index ] = now + TF2BOT_STUCK_JUMP_SECONDS
+			tf2botMovementState.stillSince[ index ] = now
+		}
+
+		// Camping detector: how long the pilot has not really moved (under
+		// TF2BOT_STAND_MOVE_DISTANCE units in the last update tick).
+		float moved = -1.0
+		if ( !isPilot )
+		{
+			tf2botMovementState.slowPos[ index ] = pos
+			tf2botMovementState.slowSince[ index ] = now
+			tf2botMovementState.mobilityUntil[ index ] = 0.0
+		}
+		else
+		{
+			moved = Distance( pos, tf2botMovementState.slowPos[ index ] )
+			if ( tf2botMovementState.slowSince[ index ] < 0.0 || moved > TF2BOT_STAND_MOVE_DISTANCE )
+			{
+				tf2botMovementState.slowPos[ index ] = pos
+				tf2botMovementState.slowSince[ index ] = now
+			}
+			else if ( GAMETYPE != "hs" && now - tf2botMovementState.slowSince[ index ] >= TF2BOT_STAND_SECONDS && now >= tf2botMovementState.mobilityCooldown[ index ] )
+			{
+				// Anti-camp: short sprint burst toward the nearest enemy instead of
+				// trading shots on the spot.
+				tf2botMovementState.mobilityUntil[ index ] = now + TF2BOT_STAND_BURST_SECONDS
+				tf2botMovementState.mobilityCooldown[ index ] = now + TF2BOT_STAND_BURST_SECONDS + TF2BOT_STAND_BURST_COOLDOWN
+				tf2botMovementState.slowSince[ index ] = now
+			}
+		}
+
+		int simType = hunter ? TF2BOT_TITAN_HUNTER_SIM_TYPE : -1
+		if ( isPilot && now < tf2botMovementState.jumpUntil[ index ] )
+		{
+			simType = 1
+		}
+		else if ( isPilot && !hunter )
+		{
+			// Leave a pilot alone while its called titan is waiting to be boarded.
+			if ( !IsValid( bot.GetPetTitan() ) )
+			{
+				int role = TF2BOT_ROLE_NONE
+				bool handled = false
+				if ( GAMETYPE == "hs" )
+				{
+					// v4.8 抓迷藏: hider 跑到藏点后蹲住不动(sim5); seeker 轮流搜查藏点(sim15)
+					handled = true
+					tf2botRoleState.roleUntil[ index ] = 0.0
+					if ( bot.GetTeam() == TEAM_MILITIA )
+					{
+						if ( tf2botRoleState.roleTarget[ index ].x == 0.0 && tf2botRoleState.roleTarget[ index ].y == 0.0 )
+							tf2botRoleState.roleTarget[ index ] = TF2BOT_OfflineHidePoint( index )
+						vector hp = tf2botRoleState.roleTarget[ index ]
+						if ( Distance( pos, hp ) < 260.0 )
+						{
+							simType = 5
+						}
+						else if ( Length( Vector( hp.x, hp.y, 0 ) ) > 1.0 )
+						{
+							simType = 15
+							BotSetTargetPos( bot, hp )
+						}
+					}
+					else
+					{
+						if ( now >= tf2botRoleState.roleUntil[ index ] )
+						{
+							tf2botRoleState.roleUntil[ index ] = now + 8.0
+							tf2botRoleState.roleTarget[ index ] = TF2BOT_OfflineHidePoint( index + int( now / 8.0 ) )
+						}
+						if ( Length( Vector( tf2botRoleState.roleTarget[ index ].x, tf2botRoleState.roleTarget[ index ].y, 0 ) ) > 1.0 )
+						{
+							simType = 15
+							BotSetTargetPos( bot, tf2botRoleState.roleTarget[ index ] )
+						}
+					}
+				}
+				else
+				{
+					role = TF2BOT_OfflineRoleUpdate( bot, index, players, now )
+				}
+
+				// v3.8: 角色卡住(1.5s 位移 < 120u) -> 弃角色, 回正面车队推进
+				if ( role != TF2BOT_ROLE_NONE )
+				{
+					if ( tf2botRoleState.rolePosTime[ index ] <= 0.0 )
+					{
+						tf2botRoleState.rolePos[ index ] = pos
+						tf2botRoleState.rolePosTime[ index ] = now
+					}
+					else if ( now - tf2botRoleState.rolePosTime[ index ] >= 1.5 )
+					{
+						if ( Distance( pos, tf2botRoleState.rolePos[ index ] ) < 120.0 )
+						{
+							tf2botRoleState.role[ index ] = TF2BOT_ROLE_NONE
+							tf2botRoleState.roleUntil[ index ] = 0.0
+							tf2botRoleState.roleFightUntil[ index ] = 0.0
+							tf2botRoleState.roleHoldUntil[ index ] = 0.0
+							tf2botRoleState.rolePosTime[ index ] = 0.0
+							role = TF2BOT_ROLE_NONE
+						}
+						else
+						{
+							tf2botRoleState.rolePos[ index ] = pos
+							tf2botRoleState.rolePosTime[ index ] = now
+						}
+					}
+				}
+				else
+				{
+					tf2botRoleState.rolePosTime[ index ] = 0.0
+				}
+
+				// v4.15 (包 v4.5): 解除 FLANK/PERCH 对主动交战的短路 —— 挨打或敌人贴脸就回正面推
+				if ( role != TF2BOT_ROLE_NONE )
+				{
+					float roleEnemyDist = TF2BOT_OfflineNearestEnemyDistance( bot, players )
+					bool roleHurt = index < tf2botDmgUntil.len() && now < tf2botDmgUntil[ index ]
+					if ( ( roleEnemyDist <= TF2BOT_BREAK_ROLE_DISTANCE && roleHurt )
+						|| roleEnemyDist <= TF2BOT_BREAK_ROLE_CLOSE_DISTANCE )
+					{
+						tf2botRoleState.role[ index ] = TF2BOT_ROLE_NONE
+						tf2botRoleState.roleUntil[ index ] = 0.0
+						tf2botRoleState.roleFightUntil[ index ] = 0.0
+						tf2botRoleState.roleHoldUntil[ index ] = 0.0
+						tf2botRoleState.rolePosTime[ index ] = 0.0
+						role = TF2BOT_ROLE_NONE
+					}
+				}
+
+				if ( role == TF2BOT_ROLE_FLANK )
+				{
+					handled = true
+					if ( now >= tf2botRoleState.roleFightUntil[ index ]
+						&& now < tf2botRoleState.roleUntil[ index ]
+						&& Distance( pos, tf2botRoleState.roleTarget[ index ] ) < TF2BOT_FLANK_ARRIVE_DISTANCE )
+					{
+						tf2botRoleState.roleFightUntil[ index ] = now + TF2BOT_FLANK_HOLD_SECONDS
+						tf2botRoleState.roleUntil[ index ] = now + TF2BOT_FLANK_HOLD_SECONDS
+					}
+					if ( now < tf2botRoleState.roleFightUntil[ index ] )
+					{
+						simType = 6
+					}
+					else
+					{
+						// 阶段0: 先绕到侧翼外沿; 到了(或超时)再切阶段1 扎到敌团屁股后面
+						if ( tf2botRoleState.roleStage[ index ] == 0
+							&& ( Distance( pos, tf2botRoleState.roleWaypoint[ index ] ) < TF2BOT_FLANK_WAYPOINT_REACH
+								|| now - tf2botRoleState.roleStageSince[ index ] > TF2BOT_FLANK_WAYPOINT_TIMEOUT ) )
+						{
+							tf2botRoleState.roleStage[ index ] = 1
+							tf2botRoleState.roleStageSince[ index ] = now
+						}
+						simType = 15
+						if ( tf2botRoleState.roleStage[ index ] == 0 )
+							BotSetTargetPos( bot, tf2botRoleState.roleWaypoint[ index ] )
+						else
+							BotSetTargetPos( bot, tf2botRoleState.roleTarget[ index ] )
+					}
+				}
+				else if ( role == TF2BOT_ROLE_PERCH )
+				{
+					handled = true
+					if ( now >= tf2botRoleState.roleHoldUntil[ index ]
+						&& Distance( pos, tf2botRoleState.roleTarget[ index ] ) < TF2BOT_PERCH_ARRIVE_DISTANCE )
+					{
+						tf2botRoleState.roleHoldUntil[ index ] = now + TF2BOT_PERCH_HOLD_SECONDS
+						tf2botRoleState.roleUntil[ index ] = now + TF2BOT_PERCH_HOLD_SECONDS
+					}
+					if ( now < tf2botRoleState.roleHoldUntil[ index ] )
+					{
+						simType = 5
+					}
+					else
+					{
+						simType = 15
+						BotSetTargetPos( bot, tf2botRoleState.roleTarget[ index ] )
+					}
+				}
+
+				if ( !handled )
+				{
+					float ndist = TF2BOT_OfflineNearestEnemyDistance( bot, players )
+					bool rushing = now < tf2botMovementState.mobilityUntil[ index ]
+					if ( !rushing )
+						rushing = ndist > TF2BOT_RUSH_ENGAGE_DISTANCE
+					// v3.9.4: 冲刺中碰上近敌 → 别纯机动, 停下来开打 (sim 走回默认战斗)
+					if ( rushing && ndist < TF2BOT_RUSH_STOP_DISTANCE )
+						rushing = false
+					if ( rushing )
+					{
+						// v3.9.5: 冲敌方质心战线, 但按 index 分车道横移 (别一窝蜂走同一条路)
+						vector front = TF2BOT_OfflineCentroid( players, bot.GetTeam(), true )
+						if ( Length( front ) > 1.0 )
+						{
+							vector ours = TF2BOT_OfflineCentroid( players, bot.GetTeam(), false )
+							vector dir = front - ours
+							float dl = Length( Vector( dir.x, dir.y, 0 ) )
+							if ( dl > 1.0 )
+							{
+								dir = Vector( dir.x / dl, dir.y / dl, 0 )
+								// v4.1 复活换线记忆: 20s 内避开死亡点 650u 内的那条车道
+								int laneIdx = index % 5 - 2
+								if ( index < tf2botLastDeathTime.len() && now - tf2botLastDeathTime[ index ] < 20.0 )
+								{
+									for ( int tryL = 0; tryL < 5; tryL++ )
+									{
+										int cand = tryL - 2
+										vector cSide = Vector( -dir.y * float( cand ) * 380.0, dir.x * float( cand ) * 380.0, 0 )
+										if ( Distance( pos, front + cSide ) > 650.0 )
+										{
+											laneIdx = cand
+											break
+										}
+									}
+								}
+								float lane = float( laneIdx ) * 380.0
+								vector side = Vector( -dir.y * lane, dir.x * lane, 0 )
+								vector goal = front + side
+								if ( Distance( pos, goal ) > 650.0 )
+								{
+									BotSetTargetPos( bot, goal )
+									simType = TF2BOT_RUSH_SIM_TYPE
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		BotSetSimulationType( bot, simType )
+
+		if ( isPilot && moved >= 0.0 )
+		{
+			tf2botTuneSpeedSum += moved
+			tf2botTuneSpeedCount++
+			if ( simType == TF2BOT_RUSH_SIM_TYPE )
+				tf2botTuneRushCount++
+		}
+		if ( hunter )
+			active++
+	}
+
+	tf2botTuneTicks++
+	if ( tf2botTuneTicks >= 30 )
+	{
+		float avgSpeed = 0.0
+		float rushShare = 0.0
+		if ( tf2botTuneSpeedCount > 0 )
+		{
+			avgSpeed = tf2botTuneSpeedSum / float( tf2botTuneSpeedCount )
+			rushShare = float( tf2botTuneRushCount ) / float( tf2botTuneSpeedCount )
+		}
+		int rf = 0
+		int rp = 0
+		for ( int ri = 0; ri < 64; ri++ )
+		{
+			if ( tf2botRoleState.role[ ri ] == TF2BOT_ROLE_FLANK )
+				rf++
+			else if ( tf2botRoleState.role[ ri ] == TF2BOT_ROLE_PERCH )
+				rp++
+		}
+		printt( "TF2BOT tune: bot avg speed / rush share / pilot samples / human speed", avgSpeed, rushShare, tf2botTuneSpeedCount, tf2botTuneHumanSpeed )
+		printt( "TF2BOT roles active: flank/perch", rf, rp )
+		tf2botTuneTicks = 0
+		tf2botTuneSpeedSum = 0.0
+		tf2botTuneSpeedCount = 0
+		tf2botTuneRushCount = 0
+	}
+
+	return active
+}
+
+vector function TF2BOT_OfflineCentroid( array<entity> players, int teamId, bool wantEnemy )
+{
+	vector sum = Vector( 0, 0, 0 )
+	int count = 0
+	foreach ( entity p in players )
+	{
+		if ( p.IsTitan() )
+			continue
+		if ( p.GetHealth() <= 0 )
+			continue
+		bool sameTeam = p.GetTeam() == teamId
+		if ( wantEnemy == sameTeam )
+			continue
+		sum = sum + p.GetOrigin()
+		count++
+	}
+	if ( count <= 0 )
+		return Vector( 0, 0, 0 )
+	return sum * ( 1.0 / float( count ) )
+}
+
+vector function TF2BOT_OfflineFlankPoint( entity bot, array<entity> players, int index )
+{
+	int teamId = bot.GetTeam()
+	vector ours = TF2BOT_OfflineCentroid( players, teamId, false )
+	vector theirs = TF2BOT_OfflineCentroid( players, teamId, true )
+	vector d = theirs - ours
+	float dl = Length( Vector( d.x, d.y, 0 ) )
+	if ( dl < 1.0 )
+		return Vector( 0, 0, 0 )
+	d = Vector( d.x / dl, d.y / dl, 0 )
+
+	// 左右按 index 奇偶分开, 两个绕后不同路
+	float sideSign = 1.0
+	if ( index % 2 == 0 )
+		sideSign = -1.0
+	vector side = Vector( -d.y * sideSign, d.x * sideSign, 0 )
+
+	vector point = theirs + d * TF2BOT_FLANK_BEHIND_OFFSET + side * TF2BOT_FLANK_SIDE_OFFSET
+	return Vector( point.x, point.y, theirs.z )
+}
+
+vector function TF2BOT_OfflineFlankWaypoint( entity bot, array<entity> players, int index )
+{
+	int teamId = bot.GetTeam()
+	vector ours = TF2BOT_OfflineCentroid( players, teamId, false )
+	vector theirs = TF2BOT_OfflineCentroid( players, teamId, true )
+	vector d = theirs - ours
+	float dl = Length( Vector( d.x, d.y, 0 ) )
+	if ( dl < 1.0 )
+		return Vector( 0, 0, 0 )
+	d = Vector( d.x / dl, d.y / dl, 0 )
+
+	float sideSign = 1.0
+	if ( index % 2 == 0 )
+		sideSign = -1.0
+	vector side = Vector( -d.y * sideSign, d.x * sideSign, 0 )
+
+	vector point = ours + d * TF2BOT_FLANK_WAYPOINT_FORWARD + side * TF2BOT_FLANK_WAYPOINT_SIDE
+	return Vector( point.x, point.y, ours.z )
+}
+
+vector function TF2BOT_OfflinePerchPoint( entity bot, array<entity> players, int index )
+{
+	int teamId = bot.GetTeam()
+	vector ours = TF2BOT_OfflineCentroid( players, teamId, false )
+	vector theirs = TF2BOT_OfflineCentroid( players, teamId, true )
+	vector d = theirs - ours
+	float dl = Length( Vector( d.x, d.y, 0 ) )
+	if ( dl < 1.0 )
+		return Vector( 0, 0, 0 )
+	d = Vector( d.x / dl, d.y / dl, 0 )
+
+	float sideSign = 1.0
+	if ( index % 2 == 0 )
+		sideSign = -1.0
+	vector side = Vector( -d.y * sideSign, d.x * sideSign, 0 )
+
+	vector point = ours + d * TF2BOT_PERCH_AHEAD_DISTANCE + side * TF2BOT_PERCH_SIDE_OFFSET
+	return Vector( point.x, point.y, ours.z )
+}
+
+int function TF2BOT_OfflineRoleUpdate( entity bot, int index, array<entity> players, float now )
+{
+	if ( now < tf2botRoleState.roleUntil[ index ] )
+		return tf2botRoleState.role[ index ]
+
+	tf2botRoleState.role[ index ] = TF2BOT_ROLE_NONE
+	if ( now < tf2botRoleState.roleReroll[ index ] )
+		return TF2BOT_ROLE_NONE
+
+	tf2botRoleState.roleReroll[ index ] = now + TF2BOT_ROLE_REROLL_SECONDS
+
+	// 夺旗/占点/奏折/边境防御这类目标模式, 不抢 bp-ort 自带的目标 sim(9/10/8/24)
+	if ( GAMETYPE == "ctf" || GAMETYPE == "ctf_comp" || GAMETYPE == "raid" || GAMETYPE == "cp" || GAMETYPE == "hh" || GAMETYPE == "fd" )
+		return TF2BOT_ROLE_NONE
+
+	if ( RandomFloatRange( 0.0, 1.0 ) > TF2BOT_ROLE_CHANCE )
+		return TF2BOT_ROLE_NONE
+
+	// 每队名额上限(不然人人都在绕后/架点, 就看不到"单走"和"车队"了)
+	int flankers = 0
+	int perchers = 0
+	foreach ( entity other in players )
+	{
+		if ( !other.IsBot() || other.GetTeam() != bot.GetTeam() )
+			continue
+		int oi = other.GetPlayerIndex()
+		if ( oi < 0 || oi >= 64 || oi == index )
+			continue
+		if ( tf2botRoleState.role[ oi ] == TF2BOT_ROLE_FLANK )
+			flankers++
+		else if ( tf2botRoleState.role[ oi ] == TF2BOT_ROLE_PERCH )
+			perchers++
+	}
+
+	string primary = ""
+	if ( index < tf2botPrimaryByIndex.len() )
+		primary = tf2botPrimaryByIndex[ index ]
+
+	bool sniper = primary == "mp_weapon_sniper" || primary == "mp_weapon_dmr" || primary == "mp_weapon_doubletake"
+	if ( sniper )
+	{
+		vector p = TF2BOT_OfflinePerchPoint( bot, players, index )
+		if ( perchers >= TF2BOT_PERCH_PER_TEAM )
+			p = Vector( 0, 0, 0 )
+		if ( Length( p ) > 1.0 )
+		{
+			tf2botRoleState.role[ index ] = TF2BOT_ROLE_PERCH
+			tf2botRoleState.roleTarget[ index ] = p
+			tf2botRoleState.roleUntil[ index ] = now + TF2BOT_PERCH_ROUTE_SECONDS + TF2BOT_PERCH_HOLD_SECONDS
+			tf2botRoleState.roleHoldUntil[ index ] = 0.0
+			printt( "TF2BOT role: perch", index, p )
+			return TF2BOT_ROLE_PERCH
+		}
+	}
+	else if ( flankers < TF2BOT_FLANKERS_PER_TEAM )
+	{
+		vector f = TF2BOT_OfflineFlankPoint( bot, players, index )
+		vector w = TF2BOT_OfflineFlankWaypoint( bot, players, index )
+		if ( Length( f ) > 1.0 )
+		{
+			tf2botRoleState.role[ index ] = TF2BOT_ROLE_FLANK
+			tf2botRoleState.roleTarget[ index ] = f
+			tf2botRoleState.roleWaypoint[ index ] = w
+			tf2botRoleState.roleStage[ index ] = 0
+			tf2botRoleState.roleStageSince[ index ] = now
+			tf2botRoleState.roleUntil[ index ] = now + TF2BOT_FLANK_ROUTE_SECONDS + TF2BOT_FLANK_HOLD_SECONDS
+			tf2botRoleState.roleFightUntil[ index ] = 0.0
+			printt( "TF2BOT role: flank", index, f )
+			return TF2BOT_ROLE_FLANK
+		}
+	}
+
+	tf2botRoleState.roleUntil[ index ] = 0.0
+	return TF2BOT_ROLE_NONE
+}
+
+bool function TF2BOT_OfflineTitanHunters_TeamHasEnemyTitan( array<entity> players, int teamId )
+{
+	foreach ( entity other in players )
+	{
+		if ( other.GetTeam() != teamId && other.IsTitan() )
+			return true
+	}
+	return false
+}
+
+int function TF2BOT_OfflineModeCmdType()
+{
+	if ( GAMETYPE == "ctf" || GAMETYPE == "ctf_comp" || GAMETYPE == "raid" )
+		return 9
+	if ( GAMETYPE == "cp" )
+		return 10
+	if ( GAMETYPE == "hh" )
+		return 8
+	if ( GAMETYPE == "fd" )
+		return 6
+	return 6
+}
+
+void function TF2BOT_OfflineAssignBotLoadout( entity player )
+{
+	if ( !player.IsBot() )
+		return
+
+	if ( tf2botPilotPrimaryDeck.len() == 0 || tf2botTitanOrder.len() == 0 )
+		TF2BOT_OfflineResetLoadoutState()
+
+	array<string> secondaries = [
+		"mp_weapon_defender",
+		"mp_weapon_mgl",
+		"mp_weapon_arc_launcher",
+		"mp_weapon_rocket_launcher"
+	]
+	array<string> sidearms = [
+		"mp_weapon_autopistol",
+		"mp_weapon_semipistol",
+		"mp_weapon_wingman"
+	]
+	array<string> ordnancePool = [
+		"mp_weapon_frag_grenade",
+		"mp_weapon_grenade_emp",
+		"mp_weapon_thermite_grenade",
+		"mp_weapon_satchel",
+		"mp_weapon_grenade_gravity"
+	]
+	array<string> passive1Pool = [
+		"pas_power_cell",
+		"pas_fast_health_regen",
+		"pas_fast_embark"
+	]
+	array<string> passive2Pool = [
+		"pas_enemy_death_icons",
+		"pas_wallhang",
+		"pas_stealth_movement"
+	]
+	array<string> suits = [
+		"medium",
+		"grapple",
+		"geist",
+		"nomad",
+		"stalker",
+		"heavy"
+	]
+	array<string> races = [
+		"race_human_male",
+		"race_human_female"
+	]
+
+	TF2BOT_OfflineProbeSuits()
+	int assigned = tf2botLoadoutAssigned
+	int pilotSlot = assigned % 10
+	int titanIndex = tf2botTitanOrder[ assigned % tf2botTitanOrder.len() ]
+	string primary = tf2botPilotPrimaryDeck[ assigned % tf2botPilotPrimaryDeck.len() ]
+	// v3.9.5 固定人格槽位: 槽 5 = A盾喷火 (A-Wall + Spitfire/lmg), 槽 6 = 狙击手
+	array<string> sniperPersonaPool = [ "mp_weapon_sniper", "mp_weapon_dmr", "mp_weapon_doubletake" ]
+	int personaSlot = assigned % 10
+	if ( personaSlot == 5 )
+		primary = "mp_weapon_lmg"
+	else if ( personaSlot == 6 )
+		primary = sniperPersonaPool[ RandomInt( sniperPersonaPool.len() ) ]
+
+	int loadoutIndex = player.GetPlayerIndex()
+	if ( loadoutIndex >= 0 && loadoutIndex < 64 )
+	{
+		while ( tf2botPrimaryByIndex.len() <= loadoutIndex )
+			tf2botPrimaryByIndex.append( "" )
+		tf2botPrimaryByIndex[ loadoutIndex ] = primary
+	}
+
+	string secondary = ""
+	string sidearm = ""
+	string ordnance = ""
+	string passive1 = ""
+	string passive2 = ""
+	string suit = ""
+	string race = ""
+	string signature = ""
+	for ( int attempt = 0; attempt < 32; attempt++ )
+	{
+		secondary = secondaries[ RandomInt( secondaries.len() ) ]
+		sidearm = sidearms[ RandomInt( sidearms.len() ) ]
+		ordnance = ordnancePool[ RandomInt( ordnancePool.len() ) ]
+		passive1 = passive1Pool[ RandomInt( passive1Pool.len() ) ]
+		passive2 = passive2Pool[ RandomInt( passive2Pool.len() ) ]
+		while ( passive2 == passive1 )
+			passive2 = passive2Pool[ RandomInt( passive2Pool.len() ) ]
+		suit = suits[ RandomInt( suits.len() ) ]
+		if ( personaSlot == 5 && tf2botAWallSuitRef != "" )
+			suit = tf2botAWallSuitRef
+		race = races[ RandomInt( races.len() ) ]
+
+		signature = primary + "|" + secondary + "|" + sidearm + "|" + ordnance + "|" + passive1 + "|" + passive2 + "|" + suit
+		if ( !tf2botUsedPilotSignatures.contains( signature ) )
+			break
+	}
+	tf2botUsedPilotSignatures.append( signature )
+
+	string prefix = "pilotLoadouts[" + pilotSlot + "]."
+	player.SetPersistentVar( prefix + "primary", primary )
+	player.SetPersistentVar( prefix + "primaryAttachment", "" )
+	player.SetPersistentVar( prefix + "primaryMod1", "" )
+	player.SetPersistentVar( prefix + "primaryMod2", "" )
+	player.SetPersistentVar( prefix + "primaryMod3", "" )
+	player.SetPersistentVar( prefix + "secondary", secondary )
+	player.SetPersistentVar( prefix + "secondaryMod1", "" )
+	player.SetPersistentVar( prefix + "secondaryMod2", "" )
+	player.SetPersistentVar( prefix + "secondaryMod3", "" )
+	player.SetPersistentVar( prefix + "weapon3", sidearm )
+	player.SetPersistentVar( prefix + "weapon3Mod1", "" )
+	player.SetPersistentVar( prefix + "weapon3Mod2", "" )
+	player.SetPersistentVar( prefix + "weapon3Mod3", "" )
+	player.SetPersistentVar( prefix + "ordnance", ordnance )
+	player.SetPersistentVar( prefix + "passive1", passive1 )
+	player.SetPersistentVar( prefix + "passive2", passive2 )
+	player.SetPersistentVar( prefix + "suit", suit )
+	player.SetPersistentVar( prefix + "race", race )
+
+	SetPersistentSpawnLoadoutIndex( player, "pilot", pilotSlot )
+	SetPersistentSpawnLoadoutIndex( player, "titan", titanIndex )
+	tf2botLoadoutAssigned++
+
+	printt(
+		"TF2BOT bot loadout assigned",
+		player,
+		"pilotSlot", pilotSlot,
+		"primary", primary,
+		"secondary", secondary,
+		"sidearm", sidearm,
+		"ordnance", ordnance,
+		"passive", passive1, passive2,
+		"suit", suit,
+		"titan", titanIndex,
+		"readbackPrimary", player.GetPersistentVar( prefix + "primary" )
+	)
+}
+
+
+float function TF2BOT_OfflineNearestEnemyDistance( entity bot, array<entity> players )
+{
+	int teamId = bot.GetTeam()
+	vector origin = bot.GetOrigin()
+	float best = 0.0
+	foreach ( entity other in players )
+	{
+		if ( other == bot || !IsAlive( other ) )
+			continue
+		int otherTeam = other.GetTeam()
+		if ( otherTeam == teamId || otherTeam <= 0 )
+			continue
+		float d = Distance( origin, other.GetOrigin() )
+		if ( best <= 0.0 || d < best )
+			best = d
+	}
+	return best
+}
+
+// ---------------- v3.6 脚本 -> DLL 仇恨提示 (击杀复仇 / CTF 扛旗) ----------------
+
+void function TF2BOT_OfflineOnPlayerKilled( entity victim, entity attacker, var damageInfo )
+{
+	if ( !IsValid( victim ) || !IsValid( attacker ) )
+		return
+	if ( !attacker.IsPlayer() )
+		return
+	int ai = attacker.GetPlayerIndex()
+	if ( ai < 0 || ai >= 64 )
+		return
+	if ( tf2botKillState.revengeUntil.len() <= ai )
+		return
+	if ( victim.GetTeam() == attacker.GetTeam() )
+		return
+	tf2botKillState.revengeUntil[ ai ] = Time() + 2.5
+	tf2botKillState.revengeTeam[ ai ] = victim.GetTeam()
+	// v3.9.5 K/D 统计 (只统计 bot 的)
+	if ( ai < tf2botKdKills.len() )
+		tf2botKdKills[ ai ]++
+	int vi = victim.GetPlayerIndex()
+	if ( vi >= 0 && vi < tf2botKdDeaths.len() && victim.IsBot() )
+	{
+		tf2botKdDeaths[ vi ]++
+		// v4.1 复活换线记忆: 记下这条命死在哪
+		if ( vi < tf2botLastDeathPos.len() )
+		{
+			tf2botLastDeathPos[ vi ] = victim.GetOrigin()
+			tf2botLastDeathTime[ vi ] = Time()
+		}
+		// v4.1 公屏互动: bot 被真人反杀
+		if ( !attacker.IsBot() )
+			TF2BOT_MaybeSay( victim, "killed_by_human" )
+	}
+	// v4.1 公屏互动: bot 击杀 (处决/连杀位)
+	if ( attacker.IsBot() )
+		TF2BOT_MaybeSay( attacker, "execution" )
+}
+
+string function TF2BOT_OfflineAggroHints()
+{
+	return tf2botAggroHints
+}
+
+void function TF2BOT_OfflineRefreshAggroHints()
+{
+	string s = ""
+	float now = Time()
+	for ( int i = 0; i < tf2botKillState.revengeUntil.len(); i++ )
+	{
+		if ( now < tf2botKillState.revengeUntil[ i ] )
+			s += "r:" + i + ":" + tf2botKillState.revengeTeam[ i ] + ";"
+	}
+	if ( GAMETYPE == "ctf" || GAMETYPE == "ctf_comp" || GAMETYPE == "raid" )
+	{
+		if ( "PlayerHasEnemyFlag" in getroottable() )
+		{
+			foreach ( entity p in GetPlayerArray() )
+			{
+				if ( !p.IsPlayer() || p.IsTitan() )
+					continue
+				if ( p.GetTeam() < 0 )
+					continue
+				if ( PlayerHasEnemyFlag( p ) )
+					s += "f:" + p.GetPlayerIndex() + ":0;"
+			}
+		}
+	}
+	// 死亡标记(MFD): 对面被标记者 = 全队围殴目标
+	if ( "GetMarked" in getroottable() )
+	{
+		foreach ( entity p in GetPlayerArray() )
+		{
+			if ( !p.IsPlayer() || p.GetTeam() < 0 )
+				continue
+			entity mk = GetMarked( p.GetTeam() )
+			if ( IsValid( mk ) && mk == p )
+				s += "m:" + p.GetPlayerIndex() + ":" + p.GetTeam() + ";"
+		}
+	}
+	// 隐身: 被隐身的人仇恨大降 (DLL 里 >280u 才按 0.25 算)
+	if ( "IsCloaked" in getroottable() )
+	{
+		foreach ( entity p in GetPlayerArray() )
+		{
+			if ( !p.IsPlayer() || p.GetTeam() < 0 )
+				continue
+			if ( IsCloaked( p ) )
+				s += "c:" + p.GetPlayerIndex() + ":0;"
+		}
+	}
+
+	// ---- v3.7: 真实伤害归因 (2s 内 victim->attacker) ----
+	for ( int vi = 0; vi < tf2botDmgAttacker.len(); vi++ )
+	{
+		if ( now < tf2botDmgUntil[ vi ] && tf2botDmgAttacker[ vi ] >= 0 )
+			s += "dmg:" + vi + ":" + tf2botDmgAttacker[ vi ] + ";"
+	}
+
+	// ---- v3.7: 赏金猎人(aitdm) 赏金 ----
+	if ( GAMETYPE == "aitdm" )
+	{
+		foreach ( entity p in GetPlayerArray() )
+		{
+			if ( !p.IsPlayer() )
+				continue
+			int bonus = p.GetPlayerNetInt( "AT_bonusPoints" )
+			if ( bonus >= 150 )
+				s += "b:" + p.GetPlayerIndex() + ":" + bonus + ";"
+		}
+	}
+
+	// ---- v3.7: 精确 Rodeo (骑乘友方泰坦的人) ----
+	foreach ( entity p in GetPlayerArray() )
+	{
+		entity tt = p.GetPetTitan()
+		if ( !IsValid( tt ) )
+			continue
+		entity rider = GetRodeoPilot( tt )
+		if ( IsValid( rider ) && rider.IsPlayer() )
+			s += "rd:" + rider.GetPlayerIndex() + ":" + p.GetTeam() + ";"
+	}
+
+	// ---- v3.7: Doomed 泰坦 ----
+	foreach ( int ei, float until in tf2botDoomedUntil )
+	{
+		if ( now < until )
+			s += "dm:" + ei + ":0;"
+	}
+
+	// ---- v3.7: FD 泰坦种类 (npc_titan: 1 核弹 2 电弧/浪人 3 迫击炮 4 狙击) ----
+	if ( GAMETYPE == "fd" || GAMETYPE.find( "fd_" ) == 0 )
+	{
+		foreach ( entity t in GetNPCArrayByClass( "npc_titan" ) )
+		{
+			if ( !IsValid( t ) )
+				continue
+			string info = ( t.GetAISettingsName() + " " + t.GetScriptName() ).tolower()
+			int tid = 0
+			if ( info.find( "nuke" ) != null )
+				tid = 1
+			else if ( info.find( "arc" ) != null || info.find( "ronin" ) != null )
+				tid = 2
+			else if ( info.find( "mortar" ) != null )
+				tid = 3
+			else if ( info.find( "sniper" ) != null || info.find( "northstar" ) != null )
+				tid = 4
+			if ( tid > 0 )
+				s += "fd:" + t.GetEntIndex() + ":" + tid + ";"
+			int tei = t.GetEntIndex()
+			if ( ( tei in tf2botDoomedUntil ) && now < tf2botDoomedUntil[ tei ] )
+				s += "dm:" + tei + ":0;"
+		}
+	}
+
+	// ---- v3.7: 终局撤离 ----
+	if ( GetGameState() == eGameState.Epilogue )
+		s += "ep:1;"
+
+	// ---- v47: 当前地图名 (DLL 用来加载 tf2bot_mobility/<map>.txt 的禁跳/台阶/滑铲跳表) ----
+	if ( GetMapName() != "" )
+		s += "mp:" + GetMapName() + ";"
+
+	// ---- v3.9.1: 预烘焙勾爪锚点 ----
+	if ( tf2botBakedAnchors.len() > 0 )
+	{
+		foreach ( vector a in tf2botBakedAnchors )
+			s += "an:" + a.x + ":" + a.y + ":" + a.z + ";"
+	}
+
+	// ---- v3.8: 电烟体积 (trace_volume targetname=smokescreen_traceblocker_vol), 给 DLL 做视线遮挡 ----
+	foreach ( entity tv in GetEntArrayByClass_Expensive( "trace_volume" ) )
+	{
+		if ( !IsValid( tv ) )
+			continue
+		string tn = tv.GetTargetName()
+		if ( tn.find( "smokescreen_traceblocker_vol" ) == null )
+			continue
+		vector o = tv.GetOrigin()
+		s += "sm:" + int( o.x ) + ":" + int( o.y ) + ":" + int( o.z ) + ";"
+	}
+
+	// ---- v4.1: bot 击杀数 (DLL 用来触发连蹲嘲讽) ----
+	foreach ( entity kp in GetPlayerArray() )
+	{
+		if ( !kp.IsBot() )
+			continue
+		int kidx = kp.GetPlayerIndex()
+		if ( kidx >= 0 && kidx < tf2botKdKills.len() )
+			s += "kills:" + kidx + ":" + tf2botKdKills[ kidx ] + ";"
+	}
+
+	// ---- v4.1: 终局 gg (一次) ----
+	if ( GetGameState() == eGameState.Epilogue && !tf2botSaidGg )
+	{
+		tf2botSaidGg = true
+		array<entity> botsNow = []
+		foreach ( entity ggp in GetPlayerArray() )
+			if ( ggp.IsBot() )
+				botsNow.append( ggp )
+		if ( botsNow.len() > 0 )
+			TF2BOT_MaybeSay( botsNow[ RandomInt( botsNow.len() ) ], "gg" )
+	}
+
+	tf2botAggroHints = s
+}
+
+void function TF2BOT_OfflineOnPlayerDamaged( entity victim, var damageInfo )
+{
+	if ( !IsValid( victim ) || !victim.IsPlayer() )
+		return
+	entity att = DamageInfo_GetAttacker( damageInfo )
+	if ( !IsValid( att ) || !att.IsPlayer() || att == victim )
+		return
+	int vi = victim.GetPlayerIndex()
+	int ai = att.GetPlayerIndex()
+	if ( vi < 0 || vi >= tf2botDmgAttacker.len() || ai < 0 || ai >= 64 )
+		return
+	tf2botDmgAttacker[ vi ] = ai
+	tf2botDmgUntil[ vi ] = Time() + 2.0
+}
+
+void function TF2BOT_OfflineOnTitanDoomed( entity victim, var damageInfo )
+{
+	if ( !IsValid( victim ) )
+		return
+	tf2botDoomedUntil[ victim.GetEntIndex() ] <- Time() + 8.0
+}
+
+// ---------------- v3.9 Step1/Step2: 物理采样 + 地图 3D 采样 (每图一次, 打日志供离线仿真烘焙路线) ----------------
+
+void function TF2BOT_DumpMovementPhysics()
+{
+	array<string> cvars = [
+		"sv_gravity",
+		"sv_airaccelerate",
+		"sv_accelerate",
+		"sv_friction",
+		"sv_stopspeed",
+		"sv_maxvelocity",
+		"sv_maxspeed"
+	]
+	printt( "TF2BOT_PHYS_START map=" + GetMapName() )
+	foreach ( string c in cvars )
+	{
+		string val = ""
+		try { val = GetConVarString( c ) } catch ( e ) { val = "N/A" }
+		printt( "TF2BOT_PHYS " + c + " = " + val )
+	}
+	printt( "TF2BOT_PHYS_END" )
+}
+
+void function TF2BOT_ProbeMap3D( vector center, float radius, float step )
+{
+	printt( "TF2BOT_MAP3D_START map=" + GetMapName() )
+	int walls = 0
+	int ledges = 0
+	for ( float x = center.x - radius; x <= center.x + radius; x += step )
+	{
+		for ( float y = center.y - radius; y <= center.y + radius; y += step )
+		{
+			vector top = Vector( x, y, center.z + 1200.0 )
+			vector bot = Vector( x, y, center.z - 400.0 )
+			TraceResults tr = TraceLine( top, bot, null, TRACE_MASK_SOLID_BRUSHONLY, TRACE_COLLISION_GROUP_NONE )
+			if ( tr.fraction < 1.0 && tr.surfaceNormal.z > 0.8 )
+			{
+				if ( tr.endPos.z - center.z >= 140.0 )
+				{
+					printt( "TF2BOT_LEDGE " + tr.endPos.x + "," + tr.endPos.y + "," + tr.endPos.z )
+					ledges++
+				}
+			}
+			array<vector> dirs = [ Vector( 1, 0, 0 ), Vector( -1, 0, 0 ), Vector( 0, 1, 0 ), Vector( 0, -1, 0 ) ]
+			foreach ( vector d in dirs )
+			{
+				vector p0 = Vector( x, y, center.z + 180.0 )
+				TraceResults wt = TraceLine( p0, p0 + d * 240.0, null, TRACE_MASK_SOLID_BRUSHONLY, TRACE_COLLISION_GROUP_NONE )
+				if ( wt.fraction < 0.95 && fabs( wt.surfaceNormal.z ) < 0.25 )
+				{
+					printt( "TF2BOT_WALL " + wt.endPos.x + "," + wt.endPos.y + "," + wt.endPos.z + "," + wt.surfaceNormal.x + "," + wt.surfaceNormal.y )
+					walls++
+				}
+			}
+		}
+	}
+	printt( "TF2BOT_MAP3D_END ledges=" + ledges + " walls=" + walls )
+}
+
+void function TF2BOT_ProbeMap3D_AfterDelay()
+{
+	Wait( 12.0 )   // v3.9.2: 25→12s, 进图后更快开始探
+	array<entity> ps = GetPlayerArray()
+	if ( ps.len() <= 0 )
+		return
+	vector c = Vector( 0, 0, 0 )
+	foreach ( entity p in ps )
+		c = c + p.GetOrigin()
+	c = c * ( 1.0 / float( ps.len() ) )
+	TF2BOT_ProbeMap3D( c, 2600.0, 400.0 )   // v3.9.2: 半径 1600→2600 (大图覆盖)
+}
+
+// ---------------- v3.9.5 中文抽象 ID 名字池 (主人 2026 id 包, 205 个) ----------------
+array<string> tf2botNamePool = []
+int tf2botNameCursor = 0
+
+void function TF2BOT_DelayedInitNamePool()
+{
+	if ( tf2botNamePool.len() > 0 )
+		return
+	tf2botNamePool = [
+				"懂你意思",
+		"懂你意思別裝了",
+		"懂你意思已截圖",
+		"這波懂你意思",
+		"懂你意思專員",
+		"大家都懂你意思",
+		"懂你意思不解釋",
+		"吃著真不燒心",
+		"掉點也不燒心",
+		"良心隊友不燒心",
+		"醬板鴨才是真愛",
+		"雪山救狐狸救我",
+		"野生狗奶永久",
+		"我要驗你戰績牌",
+		"我要驗牌別叫",
+		"過來給我擦皮鞋",
+		"輸了喊擦皮鞋",
+		"弱者喝飲料強者喝大水",
+		"1.5L大水戰神",
+		"喝口大水看你送",
+		"養龍蝦託管中",
+		"龍蝦在替我打",
+		"SBTI測出純串",
+		"隨橙想你馬倒成功",
+		"全靠古力實力零",
+		"這波夯爆了",
+		"不講不講他要急",
+		"好了好了不講不講",
+		"紫薯精甩鍋第一",
+		"飯店寒假工選手",
+		"胡蘿蔔紙巾背鍋",
+		"閃身步躲隊友奶",
+		"狗熊哆嗦毛走位",
+		"浪子踢球踢飛晉級賽",
+		"我再VEN一次投不投",
+		"你去坐高麗菜那桌",
+		"她很壞嘟嘟嘟",
+		"比比拉布戰神",
+		"我的刀盾在哪",
+		"眼睛瞎在手機上",
+		"純正跨年奶蛙",
+		"大水時代活化石",
+		"尬電純串版",
+		"賽博驗牌師",
+		"0-21但我是核心",
+		"別救我我躺著看",
+		"隊友死光我刷野",
+		"不贏我把鍵盤吃",
+		"我玩亞索打輔助",
+		"閃現撞牆專業戶",
+		"治療留著下輩子",
+		"技能全空氣勢足",
+		"別噴了再噴掛機",
+		"大招專門嚇唬人",
+		"死得夠快噴不到",
+		"專幫對面疊殺人書",
+		"經濟最高傷害最低",
+		"問就是網卡其實菜",
+		"剛學會走路別催",
+		"這把純純旅遊局",
+		"單帶到天荒地老",
+		"搶紅buff就去送",
+		"白給王中王",
+		"落地成盒不燒心",
+		"搜打撤變搜打死",
+		"滿配六套送快遞",
+		"專吃隊友包",
+		"舔包比開槍快",
+		"煙霧彈封隊友臉",
+		"閃光彈全白自己人",
+		"混煙達人一秒倒",
+		"靜步走到對面臉上",
+		"背身掃射描邊大師",
+		"殘局一打五全空槍",
+		"別報點我關了聲音",
+		"我耳朵聾但手更殘",
+		"開麥就罵閉麥就送",
+		"選位全靠閉眼點",
+		"這把算我求你贏",
+		"對面前排是我爹",
+		"別問問就是保KDA",
+		"戰績負的但嘴硬",
+		"我死了但精神還在",
+		"隊友太強我好累",
+		"蹲坑忘紙用襪擦",
+		"隔夜泡麵拌腳皮",
+		"拉稀到靈魂出竅",
+		"摳完腳順便捏臉",
+		"褲襠藏兩斤大蒜",
+		"放屁燻閃退對面",
+		"廁所WiFi信號好",
+		"澡堂撿肥皂冠軍",
+		"嘔吐物裡的金針菇",
+		"鼻屎彈隊友嘴裡",
+		"腳氣重到燻死蚊",
+		"借五百下輩子還",
+		"吃霸王餐嫌菜鹹",
+		"欠錢是大大你叫哥",
+		"偷電瓶車求撈人",
+		"蹭飯蹭到你破產",
+		"騙吃騙喝順兩包煙",
+		"不幹活天天催工資",
+		"甩鍋二十年不粘手",
+		"道德早就讓我賣了",
+		"人品負一萬臉皮厚",
+		"剛出獄求個穩贏局",
+		"丫頭你引起哥注意",
+		"哥抽的不是煙是寂寞",
+		"加V發兩塊五紅包",
+		"中年油膩地中海",
+		"豆豆鞋踩穿地球",
+		"社會搖搖出腦震盪",
+		"全村最靚街溜子",
+		"女人只信V我50",
+		"絕絕子家人們誰懂",
+		"栓Q我真的會謝",
+		"芭比Q了退退退",
+		"純愛戰士其實舔狗",
+		"集美咱就是無語住",
+		"尊嘟假嘟O.o",
+		"汗流浹背了吧老弟",
+		"雞你太美不死鳥",
+		"偷感很重賽博老鼠",
+		"沒苦硬吃大冤種",
+		"頂級沸羊羊本羊",
+		"剛被富婆踹下床",
+		"窩囊廢裡戰鬥機",
+		"舔了發黴綠豆糕",
+		"喝了半碗餿豆漿",
+		"生大蒜對著你哈氣",
+		"口水滴你鍵盤F鍵",
+		"吞了飛進嘴的蚊子",
+		"七天沒洗加絨襪",
+		"剛把指甲黑泥吃掉",
+		"逆天",
+		"純串",
+		"偽人",
+		"典中典",
+		"樂子人",
+		"牢大",
+		"沒繃住",
+		"糖完了",
+		"別叫",
+		"急眼了",
+		"這下懂",
+		"賽博鼠",
+		"純獄風",
+		"味太沖",
+		"哈基米",
+		"叮咚雞",
+		"懂意思",
+		"不燒心",
+		"喝大水",
+		"要驗牌",
+		"擦皮鞋",
+		"醬板鴨",
+		"紫薯精",
+		"養龍蝦",
+		"馬倒成",
+		"比拉布",
+		"我刀盾",
+		"夯爆了",
+		"奶蛙哥",
+		"街溜子",
+		"沸羊羊",
+		"大冤種",
+		"老賴王",
+		"白給怪",
+		"描邊師",
+		"舔包王",
+		"閃撞牆",
+		"純舔狗",
+		"摳腳大",
+		"隔夜湯",
+		"豆豆鞋",
+		"零幀起",
+		"腦幹缺",
+		"已黑化",
+		"微死態",
+		"其實沒懂",
+		"已截圖了",
+		"建議嚴查",
+		"不講不講",
+		"我要驗牌",
+		"我是小丑",
+		"擦皮鞋手",
+		"手裡爛牌",
+		"贏了再叫",
+		"強者喝大水",
+		"弱者喝飲料",
+		"不燒心廚子",
+		"野生狗奶哥",
+		"養龍蝦託管",
+		"雪山救狐狸",
+		"真愛醬板鴨",
+		"紫薯精寒假",
+		"胡蘿蔔紙巾",
+		"你坐高麗菜",
+		"剛摳完腳",
+		"剛蹲完坑",
+		"借錢不還",
+		"順兩包煙",
+		"剛放完屁",
+		"孝死我",
+		"真繃不住",
+		"關注永雛塔菲謝謝喵",
+		"謝謝喵（已經紅溫了）",
+		"這波操作謝謝喵",
+		"塔菲說你菜謝謝喵",
+		"別送了謝謝喵",
+		"贏了謝謝喵輸了你菜喵",
+		"塔菲教我這麼玩的喵",
+		"喵喵喵把你頭擰下來",
+		"對不起喵我手滑送了喵",
+		"塔門保佑這把別碰見人",
+		"謝謝喵（已截圖檢舉）",
+		"塔菲腦殼裡全是糖漿",
+		"糖菲本菲喵喵喵",
+		"純種雛草姬零智商",
+		"雛草姬正在用腳操作",
+		"塔菲的小腦瓜已宕機",
+		"雛草姬發瘋咬死對面",
+		"糖菲騎士團首席白給",
+		"腦幹已被塔菲喵沒了",
+		"聽完塔菲笑聲智商減百",
+		"糖度超標建議送去回爐",
+		"塔菲騎著奶龍喊曼波",
+		"曼波曼波謝謝喵",
+		"我是奶龍謝謝喵",
+		"歐瑪吉里永雛塔菲",
+		"塔菲和奶龍搶經驗",
+		"曼波奶龍雛草姬三合一",
+		"哈基米南北綠豆謝謝喵",
+		"奶蛙變成塔菲的狗",
+		"叮咚雞叫醒睡覺的塔菲",
+		"塔菲一屁股坐穿曼波",
+		"曼波聲波震暈雛草姬",
+		"奶龍肚皮彈飛塔菲喵",
+		"曼波曼波歐瑪吉里",
+		"曼波一響智商清零",
+		"我是奶龍你才是奶龍",
+		"奶龍的肚皮彈飛你",
+		"超級無敵大奶龍",
+		"奶龍餓了先吃個塔",
+		"咕咕嘎嘎糖菲騎士",
+		"阿西嘎阿西嘎奶龍王",
+		"塔菲粉絲但只玩送頭流",
+		"罵我可以罵塔菲不行喵",
+		"你這走位像塔菲的腳",
+		"對面打野快來看塔菲喵",
+		"搶我兵線祝你變奶龍",
+		"問就是塔菲讓我送的喵",
+		"這把算奶龍萌混過關",
+		"糖菲正在用腳按技能",
+		"曼波式走位專躲隊友奶",
+		"謝謝喵",
+		"塔門",
+		"雛草姬",
+		"糖菲喵",
+		"塔菲狗",
+		"永雛糖",
+		"喵喵怪",
+		"曼波喵",
+		"奶龍菲",
+		"聖糖菲",
+		"塔到家",
+		"腦空喵",
+		"曼波",
+		"奶龍",
+		"糖菲",
+		"奶蛙",
+		"歐瑪吉里",
+		"哇嘎乃",
+		"純糖",
+		"糖到家",
+		"咕咕嘎",
+		"齁甜王",
+		"曼波鼠",
+		"奶龍爹",
+		"糖漿怪",
+		"空心龍",
+		"關注永雛塔菲",
+		"謝謝喵紅溫了",
+		"這波謝謝喵",
+		"塔菲說你菜",
+		"已截圖檢舉喵",
+		"永雛塔菲喵",
+		"曼波歐瑪吉里",
+		"超級大奶龍",
+		"哈基米奶蛙",
+		"聖糖菲大王"
+	]
+	for ( int i = tf2botNamePool.len() - 1; i > 0; i-- )
+	{
+		int j = RandomInt( i + 1 )
+		string t = tf2botNamePool[ i ]
+		tf2botNamePool[ i ] = tf2botNamePool[ j ]
+		tf2botNamePool[ j ] = t
+	}
+	tf2botNameCursor = 0
+}
+
+string function TF2BOT_DelayedNextName()
+{
+	TF2BOT_DelayedInitNamePool()
+	if ( !( "tf2botUsedNames" in getroottable() ) )
+		getroottable().tf2botUsedNames <- {}
+	string n = ""
+	for ( int tries = 0; tries < 32; tries++ )
+	{
+		if ( tf2botNameCursor >= tf2botNamePool.len() )
+			tf2botNameCursor = 0
+		n = tf2botNamePool[ tf2botNameCursor ]
+		tf2botNameCursor++
+		if ( !( n in getroottable().tf2botUsedNames ) )
+			break
+	}
+	getroottable().tf2botUsedNames[ n ] <- true
+	return n
+}
+
+// ---------------- v3.9.5 低 K/D 换配装 ----------------
+void function TF2BOT_OfflineRerollLoadout( entity bot )
+{
+	if ( !IsValid( bot ) || !bot.IsBot() )
+		return
+	array<string> secondaries = [ "mp_weapon_defender", "mp_weapon_mgl", "mp_weapon_arc_launcher", "mp_weapon_rocket_launcher" ]
+	array<string> sidearms = [ "mp_weapon_autopistol", "mp_weapon_semipistol", "mp_weapon_wingman" ]
+	array<string> ordnancePool = [ "mp_weapon_frag_grenade", "mp_weapon_grenade_emp", "mp_weapon_thermite_grenade", "mp_weapon_satchel", "mp_weapon_grenade_gravity" ]
+	array<string> passive1Pool = [ "pas_power_cell", "pas_fast_health_regen", "pas_fast_embark" ]
+	array<string> passive2Pool = [ "pas_enemy_death_icons", "pas_wallhang", "pas_stealth_movement" ]
+	array<string> suits = [ "medium", "grapple", "geist", "nomad", "stalker", "heavy" ]
+	array<string> races = [ "race_human_male", "race_human_female" ]
+	if ( tf2botPilotPrimaryDeck.len() == 0 )
+		TF2BOT_OfflineResetLoadoutState()
+
+	int slot = RandomInt( 10 )
+	string primary = tf2botPilotPrimaryDeck[ RandomInt( tf2botPilotPrimaryDeck.len() ) ]
+	string prefix = "pilotLoadouts[" + slot + "]."
+	bot.SetPersistentVar( prefix + "primary", primary )
+	bot.SetPersistentVar( prefix + "secondary", secondaries[ RandomInt( secondaries.len() ) ] )
+	bot.SetPersistentVar( prefix + "weapon3", sidearms[ RandomInt( sidearms.len() ) ] )
+	bot.SetPersistentVar( prefix + "ordnance", ordnancePool[ RandomInt( ordnancePool.len() ) ] )
+	bot.SetPersistentVar( prefix + "passive1", passive1Pool[ RandomInt( passive1Pool.len() ) ] )
+	string p2 = passive2Pool[ RandomInt( passive2Pool.len() ) ]
+	bot.SetPersistentVar( prefix + "passive2", p2 )
+	bot.SetPersistentVar( prefix + "suit", suits[ RandomInt( suits.len() ) ] )
+	bot.SetPersistentVar( prefix + "race", races[ RandomInt( races.len() ) ] )
+	SetPersistentSpawnLoadoutIndex( bot, "pilot", slot )
+	int bi = bot.GetPlayerIndex()
+	if ( bi >= 0 && bi < 64 )
+	{
+		while ( tf2botPrimaryByIndex.len() <= bi )
+			tf2botPrimaryByIndex.append( "" )
+		tf2botPrimaryByIndex[ bi ] = primary
+	}
+	printt( "TF2BOT loadout rerolled (low K/D)", bot, "slot", slot, "primary", primary )
+}
+
+// ---------------- v3.9.5 suit 探针 + A-Wall 技能(ref) 自动识别 ----------------
+void function TF2BOT_OfflineProbeSuits()
+{
+	if ( tf2botSuitProbed )
+		return
+	tf2botSuitProbed = true
+	try
+	{
+		array<string> refs = GetAllItemRefsOfType( eItemTypes.PILOT_SUIT )
+		string line = "TF2BOT suit refs:"
+		foreach ( string r in refs )
+		{
+			line += " " + r
+			string low = r.tolower()
+			if ( low.find( "cover" ) != null || low.find( "wall" ) != null || low.find( "shield" ) != null || low.find( "hard" ) != null )
+				tf2botAWallSuitRef = r
+		}
+		printt( line )
+		if ( tf2botAWallSuitRef == "" )
+		{
+			// 2026-12-26 实测 suit refs = medium geist grapple nomad heavy light stalker (没有 cover/wall 字样)
+			// 社区对应关系: heavy 最可能是 A-Wall (重甲护盾) -> 兜底用它, 日志里对比确认
+			tf2botAWallSuitRef = "heavy"
+		}
+		printt( "TF2BOT A-Wall suit ref =", tf2botAWallSuitRef )
+	}
+	catch ( err )
+	{
+		printt( "TF2BOT suit probe failed:", err )
+	}
+}
+
+// ---------------- v4.1 公屏互动 (限流防刷屏; 修正 Gemini 片段: 无 GetIndex(), 用 GetPlayerIndex) ----------------
+void function TF2BOT_MaybeSay( entity bot, string eventType )
+{
+	if ( !IsValid( bot ) || !bot.IsPlayer() )
+		return
+	float now = Time()
+	if ( now - tf2botChatLastGlobal < 18.0 )
+		return
+	int bidx = bot.GetPlayerIndex()
+	if ( bidx < 0 || bidx >= tf2botChatLastBot.len() )
+		return
+	if ( now - tf2botChatLastBot[ bidx ] < 35.0 )
+		return
+
+	array<string> bw = []
+	float bprob = 0.0
+	if ( eventType == "execution" )
+	{
+		bw = [ "ez", "?" ]
+		bprob = 0.28
+	}
+	else if ( eventType == "battery" )
+	{
+		bw = [ "ez", "6" ]
+		bprob = 0.22
+	}
+	else if ( eventType == "nuke" )
+	{
+		bw = [ "?", "ez" ]
+		bprob = 0.30
+	}
+	else if ( eventType == "killed_by_human" )
+	{
+		bw = [ "6", "?", "wtf" ]
+		bprob = 0.16
+	}
+	else if ( eventType == "gg" )
+	{
+		bw = [ "gg" ]
+		bprob = 0.45
+	}
+	if ( bw.len() == 0 || RandomFloat( 1.0 ) > bprob )
+		return
+	string msg = bw[ RandomInt( bw.len() ) ]
+	tf2botChatLastGlobal = now
+	tf2botChatLastBot[ bidx ] = now
+	try
+	{
+		string line = "[" + bot.GetPlayerName() + "] " + msg
+		foreach ( entity hp in GetPlayerArray() )
+			if ( IsValid( hp ) && !hp.IsBot() )
+				Chat_ServerPrivateMessage( hp, line, false )
+	}
+	catch ( err )
+	{
+		printt( "TF2BOT banter failed:", err )
+	}
+}
+
+// ---------------- v4.8 抓迷藏 (Hide and Seek, GAMETYPE=="hs", IMC=seeker / MILITIA=hider) ----------------
+vector function TF2BOT_OfflineHidePoint( int seed )
+{
+	// 用预烘焙高点锚点当藏点 (散布到屋顶/边缘), 无锚点时退回粗略散点
+	if ( tf2botBakedAnchors.len() > 0 )
+	{
+		vector a = tf2botBakedAnchors[ abs( seed * 7 + 3 ) % tf2botBakedAnchors.len() ]
+		float jx = float( ( seed % 3 ) - 1 ) * 220.0
+		float jy = float( ( ( seed / 3 ) % 3 ) - 1 ) * 220.0
+		return Vector( a.x + jx, a.y + jy, a.z )
+	}
+	return Vector( 0, 0, 0 )
+}
+
+
+// ================= v4.18 (参考包 v4.7) 真人 MVP 轻量探针 =================
+// ConVar `tf2bot_mvp_probe` 由 bp_ort 注册 (默认 0 关闭); 启动项 +tf2bot_mvp_probe 1 或控制台 tf2bot_mvp_probe 1 开启
+// 输出 MVP_SAMPLE / MVP_KILL 单行 CSV, 事后 python3 analyze_mvp_logs.py nslog*.txt 汇总真人基线
+const float TF2BOT_PROBE_INTERVAL = 0.20 // 5Hz 轻量采样
+int tf2botMvpProbeEpoch = 0
+
+bool function TF2BOT_MvpProbe_Enabled()
+{
+	try
+	{
+		return GetConVarInt( "tf2bot_mvp_probe" ) == 1
+	}
+	catch ( e )
+	{
+		return false
+	}
+}
+
+void function TF2BOT_MvpProbe_Init()
+{
+	tf2botMvpProbeEpoch++
+	int myEpoch = tf2botMvpProbeEpoch
+	AddCallback_OnPlayerKilled( TF2BOT_MvpProbe_OnKill )
+	thread TF2BOT_MvpProbe_Loop( myEpoch )
+}
+
+void function TF2BOT_MvpProbe_Loop( int epoch )
+{
+	while ( epoch == tf2botMvpProbeEpoch )
+	{
+		Wait( TF2BOT_PROBE_INTERVAL )
+		if ( !TF2BOT_MvpProbe_Enabled() )
+			continue
+
+		float t = Time()
+		foreach ( entity p in GetPlayerArray() )
+		{
+			if ( !IsValid( p ) || p.IsBot() || !IsAlive( p ) )
+				continue
+
+			vector pos = p.GetOrigin()
+			vector vel = p.GetVelocity()
+			vector ang = p.EyeAngles()
+			float hspd = sqrt( vel.x * vel.x + vel.y * vel.y )
+			int isTitan = p.IsTitan() ? 1 : 0
+			int onGround = p.IsOnGround() ? 1 : 0
+			int hp = p.GetHealth()
+			int maxHp = p.GetMaxHealth()
+			float hpPct = ( maxHp > 0 ) ? ( hp * 100.0 / maxHp ) : 0.0
+
+			string wep = ""
+			entity active = p.GetActiveWeapon()
+			if ( IsValid( active ) )
+				wep = active.GetWeaponClassName()
+
+			// 紧凑单行 CSV: MVP_SAMPLE t,name,titan,onGround,hpPct,hspd,vz,pitch,yaw,px,py,pz,wep
+			print( format(
+				"MVP_SAMPLE %.2f,%s,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.0f,%.0f,%.0f,%s",
+				t, p.GetPlayerName(), isTitan, onGround, hpPct,
+				hspd, vel.z, ang.x, ang.y,
+				pos.x, pos.y, pos.z, wep
+			) )
+		}
+	}
+}
+
+void function TF2BOT_MvpProbe_OnKill( entity victim, entity attacker, var damageInfo )
+{
+	if ( !TF2BOT_MvpProbe_Enabled() )
+		return
+	if ( !IsValid( attacker ) || !attacker.IsPlayer() || attacker.IsBot() )
+		return
+
+	float t = Time()
+	vector ap = attacker.GetOrigin()
+	vector vp = IsValid( victim ) ? victim.GetOrigin() : ap
+	float dist = Distance( ap, vp )
+	int aTitan = attacker.IsTitan() ? 1 : 0
+	int vTitan = ( IsValid( victim ) && victim.IsTitan() ) ? 1 : 0
+	float hpPct = ( attacker.GetMaxHealth() > 0 ) ? ( attacker.GetHealth() * 100.0 / attacker.GetMaxHealth() ) : 0.0
+
+	print( format(
+		"MVP_KILL %.2f,%s,%d,%d,%.1f,%.1f",
+		t, attacker.GetPlayerName(), aTitan, vTitan, dist, hpPct
+	) )
+}

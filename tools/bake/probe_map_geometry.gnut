@@ -1,0 +1,42 @@
+// 自动采样当前地图的 3D 屋顶边缘、竖直墙面和勾爪锚点，输出 JSON 行到 nslog
+global function TF2BOT_ProbeMap3D
+
+void function TF2BOT_ProbeMap3D( vector center, float radius = 2200.0, float step = 280.0 )
+{
+    printt( "TF2BOT_MAP3D_START map=" + GetMapName() )
+    int walls = 0
+    int ledges = 0
+
+    for ( float x = center.x - radius; x <= center.x + radius; x += step )
+    {
+        for ( float y = center.y - radius; y <= center.y + radius; y += step )
+        {
+            vector top = <x, y, center.z + 1200.0>
+            vector bot = <x, y, center.z - 400.0>
+            TraceResults tr = TraceLine( top, bot, [], TRACE_MASK_SOLID_BRUSHONLY, TRACE_COLLISION_GROUP_NONE )
+            if ( tr.fraction < 1.0 && tr.surfaceNormal.z > 0.8 )
+            {
+                // 记录高出基准面 >= 140u 的屋顶/平台作为 Rooftop / Grapple 候选点
+                if ( tr.endPos.z - center.z >= 140.0 )
+                {
+                    printt( "TF2BOT_LEDGE " + tr.endPos.x + "," + tr.endPos.y + "," + tr.endPos.z )
+                    ledges++
+                }
+            }
+
+            // 水平 4 向探测竖直可墙跑立面
+            array<vector> dirs = [ <1,0,0>, <-1,0,0>, <0,1,0>, <0,-1,0> ]
+            foreach ( vector d in dirs )
+            {
+                vector p0 = <x, y, center.z + 180.0>
+                TraceResults wt = TraceLine( p0, p0 + d * 240.0, [], TRACE_MASK_SOLID_BRUSHONLY, TRACE_COLLISION_GROUP_NONE )
+                if ( wt.fraction < 0.95 && fabs( wt.surfaceNormal.z ) < 0.25 )
+                {
+                    printt( "TF2BOT_WALL " + wt.endPos.x + "," + wt.endPos.y + "," + wt.endPos.z + "," + wt.surfaceNormal.x + "," + wt.surfaceNormal.y )
+                    walls++
+                }
+            }
+        }
+    }
+    printt( "TF2BOT_MAP3D_END ledges=" + ledges + " walls=" + walls )
+}

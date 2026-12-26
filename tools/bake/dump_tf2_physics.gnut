@@ -1,0 +1,26 @@
+// 运行一次导出当前 Northstar 服务器的真实机动物理参数到 nslog
+global function TF2BOT_DumpMovementPhysics
+
+void function TF2BOT_DumpMovementPhysics()
+{
+    array<string> cvars = [
+        "sv_gravity",
+        "sv_airaccelerate",
+        "sv_accelerate",
+        "sv_friction",
+        "sv_stopspeed",
+        "sv_maxvelocity",
+        "sv_maxspeed",
+        "player_wallrun_speed",
+        "player_grapple_pull_speed"
+    ]
+    printt( "TF2BOT_PHYS_START map=" + GetMapName() )
+    foreach ( string c in cvars )
+    {
+        // 用安全方式尝试读取
+        string val = ""
+        try { val = GetConVarString( c ) } catch ( e ) { val = "N/A" }
+        printt( "TF2BOT_PHYS " + c + " = " + val )
+    }
+    printt( "TF2BOT_PHYS_END" )
+}

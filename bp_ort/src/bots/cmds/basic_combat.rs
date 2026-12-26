@@ -1,0 +1,3208 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+use high::squirrel::call_sq_function;
+use mid::squirrel::SQVM_SERVER;
+use rand::{Rng, thread_rng};
+use rrplug::{
+    bindings::class_types::{cbaseentity::CBaseEntity, cplayer::CPlayer, cweaponx::CWeaponX},
+    high::UnsafeHandle,
+    prelude::{EngineToken, *},
+};
+use shared::{
+    classes::{TitanClass as TC, get_player_titan_class},
+    utils::{get_player_index, nudge_type},
+};
+use std::{cell::UnsafeCell, sync::atomic::Ordering};
+
+use crate::{
+    bindings::{Action, CUserCmd},
+    bots::{AIM_PENALTY_VALUE, BotData, cmds_helper::CUserCmdHelper, cmds_utils::*},
+    navmesh::metrics as nav_metrics,
+    utils::{get_ents_by_class_name, get_net_var, get_weaponx_name, lookup_ent},
+};
+
+use super::BotShared;
+use super::titan_v493::titan_optics;
+
+const TITAN_TARGET_SNAP_EXTENTS: Vector3 = Vector3::new(200., 200., 500.);
+const TITAN_TARGET_MAX_SNAP: f32 = 160.;
+const TITAN_TARGET_CHECK_SECONDS: f32 = 0.2;
+
+/// this cannot be accessed from multiple places so it's safe
+static HEADHUNTER_DATA: EngineGlobal<UnsafeCell<HeadHunterData>> =
+    EngineGlobal::new(UnsafeCell::new(HeadHunterData {
+        last_checked: -1,
+        batteries: Vec::new(),
+        hardpoints: Vec::new(),
+    }));
+static CTF_DATA: EngineGlobal<UnsafeCell<CtfData>> = EngineGlobal::new(UnsafeCell::new(CtfData {
+    last_checked: -1,
+    flags: Vec::new(),
+    bases: Vec::new(),
+}));
+
+struct HeadHunterData {
+    last_checked: i32,
+    batteries: Vec<Vector3>,
+    hardpoints: Vec<Vector3>,
+}
+
+struct CtfData {
+    last_checked: i32,
+    flags: Vec<(Vector3, i32, u32)>,
+    bases: Vec<(Vector3, i32)>,
+}
+
+// TODO INFO bots may be crashing "in titans" when in fact they crash when checking a player when they are embarking
+pub(crate) fn basic_combat(
+    player: &mut CPlayer,
+    helper: &CUserCmdHelper,
+    sim_type: i32,
+    local_data: &mut BotData,
+    shared_data: &mut BotShared,
+) -> CUserCmd {
+    let mut v = Vector3::ZERO;
+    let v = &mut v;
+    let origin = unsafe { *player.get_origin(v) };
+    let team = player.m_iTeamNum;
+    let is_titan = unsafe { (helper.sv_funcs.is_titan)(nudge_type::<&CBaseEntity>(player)) };
+    // v3.9.3: 铁驭 / 泰坦 彻底分开写 —— 泰坦走 titan_combat (战斗逻辑完全不同)
+    if is_titan {
+        return super::titan_combat::titan_combat(player, helper, sim_type, local_data, shared_data);
+    }
+
+    // v4.18b (参考包 v4.7) 安全窗口人机分离: 泰坦侧按 Use 下机后, 铁驭只负责「跑电池 → 回机上电」
+    if helper.globals.curTime < local_data.battery_run_until {
+        if let Some(cmd) = battery_run_pilot(player, helper, local_data, origin) {
+            return cmd;
+        }
+        local_data.battery_run_until = 0.0; // 拿不到/找不到泰坦 → 放弃, 回常规逻辑
+    }
+
+    let own_titan_class = TC::Ion;
+
+    // v3.5 PvE: 边境防御这类没玩家敌人的波次, 打 AI 实体 (npc_titan/grunt/...)
+    if pve_targets_enabled(helper.globals.curTime) {
+        let has_enemy_player = enemy_player_iterator(team, helper).next().is_some();
+        if !has_enemy_player {
+            if let Some(npc_cmd) = npc_combat(player, helper, local_data, origin, is_titan) {
+                return npc_cmd;
+            }
+        }
+    }
+
+    let mut target = unsafe {
+        find_player_in_view(
+            origin,
+            Some(*(helper.sv_funcs.view_angles)(player, v)),
+            team,
+            helper,
+            None,
+            None,
+            is_titan,
+            false, // v4.22: titan_mode (铁驭走旧视锥/旧 LOS)
+            // disabled for now since it doesn't actually help instead it makes them worse
+            // Some(player.player_index.copy_inner()),
+            // Some(shared.reserved_targets.as_ref()),
+        )
+        .map(|(player, should_shoot)| ((*player.get_origin(v), player), should_shoot))
+        .or_else(|| unsafe {
+            // v3: 看不见敌人时的目标选择走轻量仇恨表 + 团队认领, 不再"打最近的人"
+            let my_index = get_player_index(player);
+            aggro_pick_target(origin, team, helper, local_data, shared_data, my_index)
+                .map(|player| ((*player.get_origin(v), player), false))
+        })
+    };
+
+    // v3.8: 电烟遮挡 → 视为看不见 (底层 trace_ray 无视烟体积, 会穿烟秒杀)
+    if let Some(((tpos, _), vis)) = &mut target {
+        if *vis && blocked_by_smoke(origin, *tpos, &script_aggro_hints(helper.globals.curTime).smokes)
+        {
+            *vis = false;
+        }
+    }
+
+    // v4.6 受击急转: 被绕后打枪 -> 0.16~0.28s 拟人反应延迟后强制切目标急转反打 (含掉血兜底)
+    {
+        let my_idx_r = get_player_index(player);
+        let react_to = update_damage_react(
+            local_data,
+            helper,
+            my_idx_r,
+            player.m_iHealth,
+            helper.globals.curTime,
+            origin,
+            player,
+        );
+        if let Some(aidx) = react_to {
+            if let Some(pa) = unsafe { (helper.sv_funcs.get_player_by_index)(aidx as i32 + 1).as_mut() }
+            {
+                if pa.m_iTeamNum != team && pa.m_iHealth > 0 {
+                    let mut av = Vector3::ZERO;
+                    let ap = unsafe { *pa.get_origin(&mut av) };
+                    let (frac, _) = view_rate(helper, origin, ap, player, false);
+                    if frac > 0.99 {
+                        target = Some(((ap, pa), true));
+                    }
+                }
+            }
+        }
+    }
+
+    // v5.1 听枪声辨位 (PVP 铁驭): 敌人朝我开枪但没打中 → 听到枪声 → 0.45~0.75s 后回头去看
+    // (打中我的情况走上面的受击急转, 0.16~0.28s 反应, 永远更快)
+    let sound_target_visible = matches!(target, Some((_, true)));
+    update_sound_react(local_data, helper, helper.globals.curTime, origin, team, helper.angles);
+
+    let mut cmd = CUserCmd::new_basic_move(Vector3::ZERO, 0, helper);
+
+    match (sim_type, &target) {
+        (6, target) if target.is_none() || matches!(target, Some((_, false))) => {
+            if let Some(pet_titan) = unsafe { (helper.sv_funcs.get_pet_titan)(player).as_ref() } {
+                path_to_target(
+                    &mut cmd,
+                    local_data,
+                    player,
+                    origin,
+                    unsafe { *pet_titan.get_origin(v) },
+                    local_data.should_recalculate_path,
+                    helper,
+                );
+            } else if let Some(((target_pos, target), _)) = target
+                && path_to_target(
+                    &mut cmd,
+                    local_data,
+                    player,
+                    origin,
+                    *target_pos,
+                    local_data.last_target_index != get_player_index(target)
+                        || local_data.should_recalculate_path,
+                    helper,
+                )
+            {
+                local_data.last_target_index = get_player_index(target)
+            }
+
+            // v3.9.1: 只留 mobility_tick 一套 (之前 path_jink + mobility 两套跳/侧移打架=抖动)
+            if let Some(((tp, _), _)) = target {
+                mobility_tick(&mut cmd, local_data, helper, player, *tp, is_titan, false);
+            }
+
+            local_data.should_recalculate_path = false;
+        }
+        (7, vision) if vision.is_none() || matches!(vision, Some((_, false))) => {
+            // this may be a big issue here
+            // this sometimes does need to recalculate the path
+            _ = path_to_target(
+                &mut cmd,
+                local_data,
+                player,
+                origin,
+                local_data.target_pos,
+                local_data.should_recalculate_path,
+                helper,
+            );
+
+            local_data.should_recalculate_path = false;            mobility_tick(&mut cmd, local_data, helper, player, local_data.target_pos, is_titan, false);
+        }
+        (8, target) if target.is_none() || matches!(target, Some((_, false))) => {
+            let (new_target_pos, should_recaculate) =
+            // check if team members are dead
+                if get_net_var(player, c"batteryCount", 191, helper.sv_funcs).unwrap_or(0) > 0{
+                    local_data.approach_range = Some(70.);
+                    (find_closest_hardpoint(origin, helper, local_data), None)
+                } else if let Some(battery) = find_closest_battery(origin, helper, local_data) {
+                    local_data.approach_range = Some(-20.);
+                    (battery, None)
+                } else if let Some(((target_pos, target), _)) = target {
+                    let result = (
+                        *target_pos,
+                        Some(
+                            local_data.last_target_index
+                                != get_player_index(target) ,
+                        ),
+                    );
+                    local_data.last_target_index = get_player_index(target);
+
+                    result
+                } else {
+                    local_data.approach_range = Some(200.);
+                    (find_closest_hardpoint(origin, helper, local_data), None)
+                };
+
+            _ = path_to_target(
+                &mut cmd,
+                local_data,
+                player,
+                origin,
+                new_target_pos,
+                should_recaculate.unwrap_or_else(|| local_data.target_pos != new_target_pos)
+                    || local_data.should_recalculate_path,
+                helper,
+            );
+
+            // not the actual use but it's okay
+            local_data.target_pos = new_target_pos;
+            local_data.should_recalculate_path = false;
+            local_data.approach_range = None;
+        }
+        (9, target) if target.is_none() || matches!(target, Some((_, false))) => {
+            let (team, player_index) = (player.m_iTeamNum, get_player_index(player) as u32);
+            let our_flag = find_flag_for(team, true, player_index, helper);
+            let their_flag = find_flag_for(team, false, player_index, helper);
+            let our_base = find_base_for(team, true, helper);
+            let _their_base = find_base_for(team, false, helper);
+
+            let is_team = move |player: &CPlayer| -> bool { player.m_iTeamNum == team };
+            // mm allocation every frame
+            let mut friendly_players = player_iterator(&is_team, helper)
+                .map(|friendly| {
+                    (
+                        unsafe { distance(*friendly.get_origin(v), their_flag.0) },
+                        std::ptr::eq(friendly, player),
+                    )
+                })
+                .collect::<Vec<_>>();
+            friendly_players.sort_by(|(dis, _), (other_dis, _)| dis.total_cmp(other_dis));
+
+            let (new_target_pos, should_recaculate) = if let Some(pet_titan) =
+                unsafe { (helper.sv_funcs.get_pet_titan)(player).as_ref() }
+            {
+                (unsafe { *pet_titan.get_origin(v) }, Some(false))
+            } else if their_flag.1 {
+                local_data.approach_range = Some(-20.);
+                (our_base, None)
+            } else if friendly_players
+                .iter()
+                .position(|(_, is_self)| *is_self)
+                .unwrap_or(usize::MAX)
+                < friendly_players.len() / 2
+            {
+                local_data.approach_range = Some(-20.);
+                (their_flag.0, None)
+            } else if distance(our_flag.0, our_base) > 30. {
+                local_data.approach_range = Some(0.);
+                (our_flag.0, None)
+            } else if (time(helper) as u64).div_euclid(30).is_multiple_of(2) {
+                (their_flag.0, None)
+            } else {
+                (our_flag.0, None)
+            };
+
+            _ = path_to_target(
+                &mut cmd,
+                local_data,
+                player,
+                origin,
+                new_target_pos,
+                should_recaculate.unwrap_or_else(|| local_data.target_pos != new_target_pos)
+                    || local_data.should_recalculate_path,
+                helper,
+            );
+
+            // not the actual use but it's okay
+            local_data.target_pos = new_target_pos;
+            local_data.should_recalculate_path = false;
+            local_data.approach_range = None;
+        }
+        (10, target) if target.is_none() || matches!(target, Some((_, false))) => {
+            super::hardpoint::basic_cap_holding(
+                player, helper, local_data, origin, &mut cmd, target,
+            );
+        }
+        (_, Some(((tgt_pos, _), vis))) => {
+            // v2: 交火不再 Walk 站桩 -> 全速 + 抖步 + 滑铲跳 + 飞天大草(空中扑脸)
+            let engage_dist = distance3(origin, *tgt_pos);
+            // v4.15 (包 v4.5/.5/.6): 残血/被泰坦盯 → 钻房间绕柱; 开放窗口 → 站/蹲偷枪
+            let enemy_titan_near = enemy_titan_iterator(helper, team).any(|t| {
+                let mut tv = Vector3::ZERO;
+                let tp = unsafe { *t.get_origin(&mut tv) };
+                distance(origin, tp) < 850.
+            });
+            if !pilot_cover_tick(
+                &mut cmd,
+                local_data,
+                helper,
+                player,
+                origin,
+                *tgt_pos,
+                enemy_titan_near,
+                engage_dist,
+            ) {
+                human_combat_move(&mut cmd, local_data, helper, player, engage_dist, *vis, *tgt_pos);
+            }
+        }
+        _ => {}
+    }
+
+    // v3.5 猛攻: 突击武器(SMG/霰弹) 目标 500~1500u 时提前开 Stim 抢身位
+    let mut want_stim = false;
+    if let Some(((tpos, _), true)) = &target {
+        let d = distance(origin, *tpos);
+        if (local_data.weapon_class == 3 || local_data.weapon_class == 4) && d > 500. && d < 1500. {
+            want_stim = true;
+        }
+    }
+
+    // v3.7: 去掉上游的 (time % 25 < 10) 全局窗口(每 25s 有 15s 按不出技能/道具), 改每 bot 时间戳门控
+    if matches!(target, Some((_, true))) && !is_titan {
+        let now_ab = helper.globals.curTime;
+        let off1 = lookup_ent(player.m_inventory.offhandWeapons[1], helper.sv_funcs)
+            .and_then(|ent| get_weaponx_name(ent, helper.sv_funcs))
+            .unwrap_or_default()
+            .to_string();
+
+        // v3.7 A-Wall (真实类名 mp_weapon_hard_cover): 中远距离拍盾守线, 6s 后撤盾
+        if off1 == "mp_weapon_hard_cover" {
+            let mut tdist = 0.;
+            if let Some(((tpos, _), true)) = &target {
+                tdist = distance(origin, *tpos);
+            }
+            if tdist > 450. && now_ab >= local_data.ability_next {
+                cmd.buttons |= Action::OffHand1 as u32;
+                local_data.ability_next = now_ab + 1.2;
+                local_data.awall_until = now_ab + 6.0;
+            }
+        }
+
+        if now_ab >= local_data.ability_next {
+            let ab = match off1.as_str() {
+                "mp_weapon_grenade_sonar" => Action::OffHand1 as u32,
+                "mp_ability_cloak" => Action::OffHand1 as u32,
+                "mp_ability_grapple" => 0,
+                "mp_ability_heal" if player.m_iHealth < 50 || want_stim => Action::OffHand1 as u32,
+                "mp_ability_shifter" if player.m_iHealth < 50 => Action::OffHand1 as u32,
+                "mp_ability_holopilot" if player.m_iHealth < 50 => Action::OffHand1 as u32,
+                _ => 0,
+            };
+            if ab != 0 {
+                cmd.buttons |= ab;
+                local_data.ability_next = now_ab + 1.2;
+            }
+        }
+
+        // v4.6 榴弹弹道: 抛物线解算 + 提前量 + 脱手 140u 防撞墙自爆 + 温雷引信
+        if now_ab >= local_data.ordnance_next {
+            let oname = lookup_ent(player.m_inventory.offhandWeapons[0], helper.sv_funcs)
+                .and_then(|ent| get_weaponx_name(ent, helper.sv_funcs))
+                .unwrap_or_default()
+                .to_string();
+            let is_nade = matches!(
+                oname.as_str(),
+                "mp_weapon_frag_grenade"
+                    | "mp_weapon_grenade_sonar"
+                    | "mp_weapon_grenade_gravity"
+                    | "mp_weapon_thermite_grenade"
+                    | "mp_weapon_grenade_emp"
+            );
+            if oname == "mp_ability_shifter" && player.m_iHealth < 50 {
+                cmd.buttons |= Action::OffHand0 as u32;
+                local_data.ordnance_next = now_ab + 3.0;
+            } else if is_nade {
+                let mut did = false;
+                if let Some(((tpos, tplayer), true)) = &mut target {
+                    let tp = *tpos;
+                    let mut tvv = Vector3::ZERO;
+                    let tvel = get_velocity_vector(helper, *tplayer, &mut tvv);
+                    // 面前 140u 脱手路径探测 (有墙/门框 -> 绝不丢, 防炸自己脚下)
+                    let dx = tp.x - origin.x;
+                    let dy = tp.y - origin.y;
+                    let hl = (dx * dx + dy * dy).sqrt().max(1.);
+                    let probe = Vector3::new(
+                        origin.x + dx / hl * 140.,
+                        origin.y + dy / hl * 140.,
+                        origin.z + 28.,
+                    );
+                    let (cf, _) = view_rate(helper, origin, probe, player, false);
+                    let clearance = cf * 140.;
+                    if let Some((yaw, pitch, cook)) = solve_grenade_ballistics(
+                        origin,
+                        tp,
+                        tvel,
+                        clearance,
+                        oname == "mp_weapon_frag_grenade",
+                    ) {
+                        let aim = Vector3::new(pitch, yaw, 0.);
+                        cmd.world_view_angles = aim;
+                        cmd.buttons |= Action::OffHand0 as u32;
+                        local_data.grenade_aim = aim;
+                        local_data.grenade_hold_until =
+                            if cook > 0.25 { now_ab + cook } else { 0. };
+                        local_data.ordnance_next = now_ab + 3.2 + cook;
+                        did = true;
+                    }
+                }
+                if !did {
+                    local_data.ordnance_next = now_ab + 0.6; // 这拍不满足条件, 0.6s 后重算
+                }
+            }
+        }
+        // v4.6 温雷: 引信倒数期间保持按住 (松手才脱手)
+        if local_data.grenade_hold_until > helper.globals.curTime {
+            cmd.buttons |= Action::OffHand0 as u32;
+            cmd.world_view_angles = local_data.grenade_aim;
+            local_data.ordnance_next = local_data.grenade_hold_until + 0.6;
+        }
+    }
+
+    // v3: 按当前主武器决定打法个性 (文档 12: 挂塔DMR / A盾喷火 / 激素闪击 / 大电笔 / 玉面手雷王)
+    if is_timedout(local_data.weapon_check, helper, 0.5) {
+        local_data.weapon_class = 0;
+        if let Some(name) = lookup_ent(player.m_inventory.activeWeapon, helper.sv_funcs)
+            .and_then(|ent| get_weaponx_name(ent, helper.sv_funcs))
+        {
+            local_data.weapon_class = classify_weapon(&name);
+        }
+        local_data.weapon_check = helper.globals.curTime;
+    }
+
+    if let Some(((target, target_player), should_shoot)) = target {
+        if let Some(target) = shared_data
+            .reserved_targets
+            .get_mut(get_player_index(target_player))
+        {
+            // a last shot target system would be a lot better imo or even preferred target
+            *target = (time(helper), get_player_index(player) as u32);
+        }
+
+        let active_weapon = lookup_ent(player.m_inventory.activeWeapon, helper.sv_funcs)
+            .and_then::<&CWeaponX, _>(|weapon| weapon.dynamic_cast());
+
+        // 0x2c is the offset to weather the weapon can charge or not
+        let (should_charge, charge_weapon) = active_weapon
+            .map(|weapon| (weapon, weapon.m_lastChargeFrac != 0.))
+            .map::<(&CBaseEntity, bool), _>(|x| (x.0, x.1))
+            .map(|(weapon, is_charge)| unsafe {
+                let charge = (helper.sv_funcs.get_weapon_charge_fraction)(weapon);
+                (
+                    is_charge
+                        && charge < 1.
+                        && !(charge == 0. && helper.globals.frameCount / 2 % 4 != 0),
+                    is_charge,
+                )
+            })
+            .unwrap_or_default();
+
+        cmd.buttons |= if should_shoot && is_timedout(local_data.last_shot, helper, 0.8) {
+            Action::Zoom as u32
+                | if (!charge_weapon && helper.globals.frameCount / 2 % 4 != 0) || should_charge {
+                    Action::Attack as u32
+                } else {
+                    Default::default()
+                }
+        } else if should_shoot {
+            0
+        } else {
+            local_data.last_shot = helper.globals.curTime;
+            0
+        };
+
+        let target =
+            if let Some(titan) = unsafe { (helper.sv_funcs.get_pet_titan)(player).as_ref() } {
+                let titan_pos = unsafe { *titan.get_origin(v) };
+
+                let (dis, ent) = view_rate(helper, titan_pos, origin, player, true);
+                if dis >= 1.0 || ent == std::ptr::from_ref(titan) {
+                    if (origin.x - titan_pos.x).powi(2) + (origin.y - titan_pos.y).powi(2) < 81000.
+                        && (helper.globals.frameCount / 2 % 4 != 0)
+                    {
+                        cmd.world_view_angles = look_at(origin, titan_pos);
+                        cmd.buttons |= Action::Use as u32;
+                    }
+                    titan_pos
+                } else {
+                    target
+                }
+            } else {
+                target
+            };
+
+        let enemy_is_titan =
+            unsafe { (helper.sv_funcs.is_titan)(nudge_type::<&mut CBaseEntity>(target_player)) };
+
+        if should_shoot {
+            local_data.seen_time = helper.globals.curTime;
+            local_data.seen_pos = target;
+        }
+
+        // ---- v4.6 铁驭反泰坦: 绕视线死角 / 偷一枪换位 / 屋顶垂射 / 骑乘偷电池 / 紧急撤离 ----
+        if !is_titan && enemy_is_titan {
+            let mut tv2 = Vector3::ZERO;
+            let tview = unsafe { *(helper.sv_funcs.view_angles)(target_player, &mut tv2) };
+            let fy = tview.y.to_radians();
+            let titan_fwd = Vector3::new(fy.cos(), fy.sin(), 0.);
+            let hp_ratio = (player.m_iHealth as f32 / 100.).clamp(0., 1.);
+            let mut titan_busy = false;
+            let mut ally_tanking = false; // v5.2: 队友泰坦顶在前面 → 放心输出窗口
+            let my_titan_dist = distance(origin, target);
+            for i in 0..32i32 {
+                if let Some(fp) = unsafe { (helper.sv_funcs.get_player_by_index)(i + 1).as_mut() } {
+                    if fp.m_iTeamNum == team
+                        && !std::ptr::eq(fp as *const CPlayer, player as *const CPlayer)
+                    {
+                        let mut fv = Vector3::ZERO;
+                        let fpos = unsafe { *fp.get_origin(&mut fv) };
+                        let fd = distance(fpos, target);
+                        if fd < 700. {
+                            titan_busy = true;
+                        }
+                        if fd < 800.
+                            && fd <= my_titan_dist + 150.
+                            && unsafe { (helper.sv_funcs.is_titan)(nudge_type::<&CBaseEntity>(fp)) }
+                        {
+                            ally_tanking = true;
+                        }
+                    }
+                }
+            }
+            // v5.2: 泰坦能不能看见我 (眼 36u → 泰坦眼 50u 射线)
+            let (titan_los_frac, _) = view_rate(
+                helper,
+                origin + Vector3::new(0., 0., 36.),
+                target + Vector3::new(0., 0., 50.),
+                player as *mut CPlayer,
+                true,
+            );
+            let titan_has_los = titan_los_frac >= 0.93;
+            let high_ground = (origin.z - target.z) >= 180. && at_open_window(helper, player, origin);
+            let side_sign = if local_data.strafe_dir >= 0. { 1. } else { -1. };
+            let out = eval_pilot_anti_titan(
+                origin,
+                target,
+                titan_fwd,
+                hp_ratio,
+                titan_busy,
+                high_ground,
+                side_sign,
+                helper.globals.curTime,
+                &mut local_data.poke_next,
+                ally_tanking,
+                titan_has_los,
+            );
+            // 世界方向: u = 离泰坦方向 (out.fwd > 0 = 后退), p = 垂直
+            let dxo = origin.x - target.x;
+            let dyo = origin.y - target.y;
+            let hl = (dxo * dxo + dyo * dyo).sqrt().max(1.);
+            let ux = dxo / hl;
+            let uy = dyo / hl;
+            let (px, py) = (-uy, ux);
+            let mut wx = out.fwd * ux + out.side * px;
+            let mut wy = out.fwd * uy + out.side * py;
+            // v5.2 state 1 走位: 建筑掩体优先(断它视线) → 没有掩体就直接钻泰坦死角(正后方 260u)
+            if out.state == 1 {
+                let blind_pt = target
+                    - Vector3::new(titan_fwd.x * 260., titan_fwd.y * 260., 0.);
+                let goal = pick_best_cover(helper, player, origin, target, true).unwrap_or(blind_pt);
+                let mut gx = goal.x - origin.x;
+                let mut gy = goal.y - origin.y;
+                let gl = (gx * gx + gy * gy).sqrt().max(1.);
+                gx /= gl;
+                gy /= gl;
+                wx = gx;
+                wy = gy;
+            }
+            // 世界 → cmd.move_(视角本地): v5.2 修正 —— 旧版把世界向量直接塞 move_(坐标混用, 进退是反的)
+            let (fxc, fys) = if should_shoot {
+                let ax = target.x - origin.x;
+                let ay = target.y - origin.y;
+                let al = (ax * ax + ay * ay).sqrt().max(1.);
+                (ax / al, ay / al)
+            } else {
+                let r = helper.angles.y.to_radians();
+                (r.cos(), r.sin())
+            };
+            let local_x = wx * fxc + wy * fys;
+            let local_y = wx * fys - wy * fxc;
+            cmd.move_ = Vector3::new(local_x, local_y, 0.);
+            cmd.buttons &= !(Action::Forward as u32
+                | Action::Back as u32
+                | Action::Walk as u32
+                | Action::Speed as u32);
+            if local_x > 0.2 {
+                cmd.buttons |= Action::Forward as u32 | Action::Speed as u32;
+            } else if local_x < -0.2 {
+                cmd.buttons |= Action::Back as u32 | Action::Speed as u32;
+            }
+            if !out.allow_fire {
+                cmd.buttons &= !(Action::Attack as u32);
+            }
+            local_data.anti_state = out.state;
+            // 需要机动脱离/进场: 交激素/隐身
+            if out.want_mob && helper.globals.curTime >= local_data.ability_next {
+                let ab_name = lookup_ent(player.m_inventory.offhandWeapons[1], helper.sv_funcs)
+                    .and_then(|ent| get_weaponx_name(ent, helper.sv_funcs))
+                    .unwrap_or_default()
+                    .to_string();
+                if matches!(
+                    ab_name.as_str(),
+                    "mp_ability_heal" | "mp_ability_cloak" | "mp_ability_shifter" | "mp_ability_holopilot"
+                ) {
+                    cmd.buttons |= Action::OffHand1 as u32;
+                    local_data.ability_next = helper.globals.curTime + 1.2;
+                }
+            }
+        }
+
+        // Never chase a visible pilot or objective deeper into geometry that
+        // the Titan hull cannot occupy. The Titan may still shoot from outside
+        // and hold its position, but it will not drive into a small room.
+        if is_titan && helper.globals.curTime >= local_data.next_titan_target_check {
+            local_data.next_titan_target_check =
+                helper.globals.curTime + TITAN_TARGET_CHECK_SECONDS;
+            let target_ok = local_data
+                .nav_query
+                .as_mut()
+                .map(|nav| {
+                    nav.nearest_point(target, &TITAN_TARGET_SNAP_EXTENTS)
+                        .map(|point| distance(point, target) <= TITAN_TARGET_MAX_SNAP)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(true);
+            local_data.titan_target_ok = target_ok;
+            if !target_ok {
+                nav_metrics::bump(&nav_metrics::NAV_TITAN_UNREACHABLE);
+                nav_metrics::log_nav_event(
+                    2,
+                    "titan_unreachable",
+                    local_data.edict,
+                    origin,
+                    target,
+                    None,
+                    0.,
+                    0,
+                );
+            }
+        }
+
+        if is_titan && !local_data.titan_target_ok {
+            cmd.move_ = Vector3::ZERO;
+            cmd.buttons &=
+                !(Action::Forward as u32 | Action::Back as u32 | Action::Walk as u32);
+        }
+
+        // Titan range control: brawlers close the gap, long-range chassis
+        // hold their preferred distance and backpedal when a target gets too
+        // close. Pilots keep the original straightforward push behavior.
+        if is_titan && should_shoot && local_data.titan_target_ok {
+            let desired_range = titan_engagement_range(own_titan_class, enemy_is_titan);
+            let target_distance = distance(origin, target);
+            if target_distance > desired_range + 90. {
+                cmd.move_ = Vector3::new(1., 0., 0.);
+                cmd.buttons |= Action::Forward as u32 | Action::Speed as u32;
+                cmd.buttons &= !(Action::Back as u32 | Action::Walk as u32);
+            } else if target_distance < desired_range - 90. {
+                cmd.move_ = Vector3::new(-1., 0., 0.);
+                cmd.buttons |= Action::Back as u32 | Action::Speed as u32;
+                cmd.buttons &= !(Action::Forward as u32 | Action::Walk as u32);
+            } else {
+                cmd.move_ = Vector3::ZERO;
+                cmd.buttons &=
+                    !(Action::Forward as u32 | Action::Back as u32 | Action::Walk as u32);
+            }
+        }
+
+        if should_shoot || sim_type == 5 || sim_type == 4 {
+            // v2 拟人化瞄准管线: 反应延迟 + 低频手抖 + 二阶弹簧阻尼 + 角速度上限
+            let mut sv = Vector3::ZERO;
+            let t_spd = get_velocity_length(helper, target_player, &mut sv);
+            let t_air = unsafe {
+                (helper.sv_funcs.is_on_ground)(nudge_type::<&CBaseEntity>(target_player)) == 0
+            };
+            let (aim_angles, can_fire) = human_aim(
+                local_data,
+                helper,
+                origin,
+                target,
+                get_player_index(target_player),
+                t_spd,
+                is_titan,
+                t_air,
+            );
+
+            cmd.world_view_angles.x = aim_angles.x;
+            cmd.world_view_angles.y = aim_angles.y;
+            cmd.world_view_angles.z = 0.;
+
+            // 开火纪律: 准星压进锥角之前不扣扳机
+            if !can_fire {
+                cmd.buttons &= !(Action::Attack as u32);
+            }
+        } else {
+            local_data.spread_offset = local_data.spread.len();
+            local_data.aim_target_idx = usize::MAX;
+        }
+
+        // v3 温雷: 敌人刚脱离视野 0.8s 内, 朝他消失的位置盲扔一发 (防蹲点/掩体后)
+        if !should_shoot && !is_titan && local_data.seen_time > 0. {
+            let now = helper.globals.curTime;
+            if now - local_data.seen_time < 0.8 && now >= local_data.ordnance_next {
+                let d = distance3(origin, local_data.seen_pos);
+                if d > 600. && d < 1500. {
+                    cmd.buttons |= Action::OffHand0 as u32;
+                    local_data.ordnance_next = now + 1.6;
+                }
+            }
+            // v3 脉冲刃/声呐侦察: 长时间没看见人, 把 sonar 雷扔出去开图
+            if now - local_data.seen_time > 5.0 && now >= local_data.sonar_next {
+                if let Some(name) =
+                    lookup_ent(player.m_inventory.offhandWeapons[0], helper.sv_funcs)
+                        .and_then(|ent| get_weaponx_name(ent, helper.sv_funcs))
+                {
+                    if name == "mp_weapon_grenade_sonar" {
+                        cmd.buttons |= Action::OffHand0 as u32;
+                        local_data.sonar_next = now + 15.0;
+                    }
+                }
+            }
+        }
+
+        let melee_range = if is_titan { 300. } else { 170. };
+        let vertical_range = if is_titan { 200. } else { 50. };
+        if distance(origin, target) < melee_range && (origin.z - target.z).abs() < vertical_range {
+            cmd.buttons |= Action::Melee as u32;
+        };
+
+        if is_titan && should_shoot && is_timedout(local_data.last_dodge, helper, 1.2)
+        {
+            cmd.buttons |= Action::Dodge as u32;
+            local_data.last_dodge = time(helper);
+        }
+
+        match (enemy_is_titan, is_titan) {
+            (true, true) => cmd.weaponselect = 0, // switch to default,
+            (true, false) => cmd.weaponselect = 1,
+            (false, true) => cmd.weaponselect = 0, // switch to default,
+            (false, false) => cmd.weaponselect = 0, // switch to default,
+        }
+
+        if is_titan && should_shoot {
+            local_data.titan = own_titan_class;
+
+            if let TC::Northstar = local_data.titan {
+                if !should_charge {
+                    // horrible!!!
+                    cmd.buttons &= !(Action::Attack as u32);
+                    cmd.buttons |=
+                        Action::Attack as u32 * (helper.globals.frameCount % 8 >= 4) as u32;
+                    cmd.buttons |= Action::Zoom as u32;
+                } else {
+                    cmd.buttons |= Action::Zoom as u32;
+                    cmd.buttons &= !(Action::Attack as u32);
+                }
+            }
+
+            cmd.buttons |= match (local_data.counter, local_data.titan) {
+                (_, TC::Scorch) if distance(origin, target) <= 200. => Action::OffHand0 as u32,
+                (0..60, TC::Scorch) => 0,
+                (60..120, TC::Ronin | TC::Ion) => 0,
+                (120..180, TC::Legion) => 0,
+                (0..60, _) => Action::OffHand0 as u32,
+                (60..120, _) => Action::OffHand1 as u32,
+                (120..180, _) => Action::OffHand2 as u32,
+                (180..240, _) => Action::OffHand3 as u32,
+                (240..300, _) if should_shoot => {
+                    local_data.counter = 0;
+                    Action::OffHand4 as u32 // core
+                }
+                (240.., _) => {
+                    local_data.counter = 0;
+                    0
+                }
+            };
+            local_data.counter += 1;
+        }
+    } else {
+        cmd.buttons |= Action::Reload as u32;
+
+        cmd.world_view_angles.x = 0.;
+    }
+
+    let actions = [
+        Action::OffHand0,
+        Action::OffHand1,
+        Action::OffHand2,
+        Action::OffHand3,
+        Action::OffHand4,
+        Action::OffhandQuick,
+    ];
+    if actions
+        .into_iter()
+        .map(|action| action as u32)
+        .any(|action| cmd.buttons & action != 0)
+        && !is_titan
+    {
+        cmd.buttons &= !(Action::Attack as u32);
+    }
+
+    if is_timedout(local_data.next_check, helper, 10f32)
+        && get_net_var(player, c"goalState", 124, helper.sv_funcs) == Some(2)
+    {
+        log::info!("bot calling titan down");
+
+        let sqvm = SQVM_SERVER
+            .get(unsafe { EngineToken::new_unchecked() })
+            .borrow();
+        if let Some(sqvm) = sqvm.as_ref() {
+            call_sq_function::<(), _>(
+                *sqvm,
+                SQFUNCTIONS.server.wait(),
+                "CodeCallback_ClientCommand",
+                (
+                    unsafe { UnsafeHandle::new(&*player) },
+                    ["ClientCommand_RequestTitan".to_owned()],
+                ),
+            )
+            .unwrap_or_default();
+        }
+
+        local_data.next_check = helper.globals.curTime;
+    }
+
+    // v4.15 (包 v4.5): 反发呆看门狗 —— 速度 <95u/s 或 move_≈0 持续 0.9s → 强推 + 起跳 + 重算路径
+    engage_watchdog(&mut cmd, local_data, helper, player, sim_type);
+
+    // v5.1.1 听枪声辨位 (拟人化): 没有可见目标时, 延迟过后照「缓入缓出」曲线朝枪声瞥一眼。
+    // 绝对角 = 起转角 + 跨度*ease(u) → 不逐帧累加、不追枪声位置 ⇒ 既不像锁头也不抽帧。
+    if !sound_target_visible {
+        let now_s = helper.globals.curTime;
+        let t0 = local_data.sound_start + local_data.sound_delay;
+        if now_s >= t0 && now_s < local_data.sound_until {
+            let u = ((now_s - t0) / local_data.sound_dur.max(0.05)).clamp(0.0, 1.0);
+            let e = u * u * (3.0 - 2.0 * u);
+            cmd.world_view_angles.x =
+                (local_data.sound_pitch0 + local_data.sound_span_pitch * e).clamp(-89.0, 89.0);
+            cmd.world_view_angles.y =
+                wrap_yaw_delta(local_data.sound_yaw0 + local_data.sound_span_yaw * e);
+            cmd.world_view_angles.z = 0.;
+        }
+    }
+
+    cmd.camera_angles = cmd.world_view_angles;
+
+    cmd
+}
+
+/// v4.15: 全局反发呆 / 强制主动冲交战看门狗 (刻意架枪/占点/A-Wall 期间不触发)
+pub(super) fn engage_watchdog(
+    cmd: &mut CUserCmd,
+    local_data: &mut BotData,
+    helper: &CUserCmdHelper,
+    player: &mut CPlayer,
+    sim_type: i32,
+) {
+    let now = helper.globals.curTime;
+    // 4/5 = 只开火站位; 10 = 占点架点; A-Wall 展开
+    if matches!(sim_type, 4 | 5 | 10) || now < local_data.awall_until {
+        local_data.idle_since = 0.0;
+        return;
+    }
+
+    let mut vv = Vector3::ZERO;
+    let vel = get_velocity_vector(helper, player, &mut vv);
+    let speed = (vel.x * vel.x + vel.y * vel.y).sqrt();
+
+    if now < local_data.unstick_until {
+        cmd.move_ = Vector3::new(1., local_data.unstick_side * 0.55, 0.);
+        cmd.buttons |= Action::Forward as u32 | Action::Speed as u32 | Action::Jump as u32;
+        return;
+    }
+
+    let mag = cmd.move_.x * cmd.move_.x + cmd.move_.y * cmd.move_.y;
+    if speed < 95. || mag < 0.08 {
+        if local_data.idle_since <= 0. {
+            local_data.idle_since = now;
+        }
+        if now - local_data.idle_since >= 0.9 {
+            local_data.unstick_side = if thread_rng().gen_bool(0.5) { 1. } else { -1. };
+            local_data.unstick_until = now + 0.85;
+            local_data.idle_since = 0.;
+            local_data.should_recalculate_path = true;
+            cmd.move_ = Vector3::new(1., local_data.unstick_side * 0.55, 0.);
+            cmd.buttons |= Action::Forward as u32 | Action::Speed as u32 | Action::Jump as u32;
+        }
+    } else {
+        local_data.idle_since = 0.;
+    }
+}
+
+/// v4.15 (包 v4.5/.5/.6): 铁驭「钻房间 / 绕柱 / 门框探头 / 窗口偷枪」微状态机
+/// 返回 true = 已接管本 tick 移动 (cmd.move_ 已写好)
+fn pilot_cover_tick(
+    cmd: &mut CUserCmd,
+    local_data: &mut BotData,
+    helper: &CUserCmdHelper,
+    player: &mut CPlayer,
+    origin: Vector3,
+    target_pos: Vector3,
+    enemy_is_titan: bool,
+    engage_dist: f32,
+) -> bool {
+    let now = helper.globals.curTime;
+    let hp_ratio = (player.m_iHealth as f32 / player.m_iMaxHealth.max(1) as f32).clamp(0.0, 1.0);
+    let need_escape = hp_ratio < 0.45 || (enemy_is_titan && engage_dist < 850.);
+    let mut rng = thread_rng();
+
+    // ---- v4.5.6 窗口偷枪: 胸口有窗台 + 眼高通透 + 头顶有顶 ----
+    if !need_escape && local_data.cover_mode == 0 {
+        if now >= local_data.window_until {
+            local_data.window_until = now + 0.12;
+            if at_open_window(helper, player, origin) {
+                if local_data.window_enter <= 0. {
+                    local_data.window_enter = now;
+                    local_data.window_hp = hp_ratio;
+                    local_data.window_phase = 0;
+                    local_data.cover_peek_next = now + 0.38 + rng.gen_range(0. .. 1.) * 0.27;
+                }
+            } else {
+                local_data.window_enter = 0.;
+                local_data.window_phase = 0;
+            }
+        }
+        if local_data.window_enter > 0. {
+            let took_hit = local_data.window_hp - hp_ratio > 0.14;
+            local_data.window_hp = hp_ratio;
+            if took_hit || hp_ratio < 0.40 || now - local_data.window_enter >= 4.0 {
+                // 挨枪 / 残血 / 同一窗口蹲满 4s → 换窗 (交给掩体逻辑拉走)
+                local_data.window_enter = 0.;
+                local_data.cover_mode = 1;
+                local_data.cover_until = now + 1.6;
+                local_data.cover_next = 0.;
+            } else {
+                if now >= local_data.cover_peek_next {
+                    local_data.window_phase = if local_data.window_phase == 0 { 1 } else { 0 };
+                    local_data.cover_peek_next = now
+                        + if local_data.window_phase == 0 {
+                            0.38 + rng.gen_range(0. .. 1.) * 0.27
+                        } else {
+                            0.65 + rng.gen_range(0. .. 1.) * 0.40
+                        };
+                }
+                if local_data.window_phase == 0 {
+                    cmd.move_ = Vector3::new(0., 0.18, 0.);
+                } else {
+                    cmd.move_ = Vector3::ZERO;
+                    cmd.buttons |= Action::Duck as u32;
+                }
+                return true;
+            }
+        }
+    }
+
+    // ---- 掩体 / 绕柱状态机 ----
+    // 0 压上(不接管) / 1 缩掩体 / 2 绕柱 / 3 门框探头
+    if need_escape {
+        if now >= local_data.cover_next {
+            local_data.cover_next = now + 0.35;
+            match pick_best_cover(helper, player, origin, target_pos, enemy_is_titan) {
+                Some(best) => {
+                    local_data.cover_pos = best;
+                    local_data.cover_mode = if enemy_is_titan && engage_dist < 520. { 2 } else { 1 };
+                }
+                None => local_data.cover_mode = 0,
+            }
+            local_data.cover_until = now + 1.4;
+        }
+    } else if local_data.cover_mode != 0 {
+        if hp_ratio >= 0.60 && local_data.cover_mode == 1 && now >= local_data.cover_until {
+            local_data.cover_mode = 3; // 回血好了: 掩体边缘探头拉扯
+            local_data.cover_until = now + 2.4;
+            local_data.cover_peek_fire = true;
+            local_data.cover_peek_next = now + 0.48;
+        } else if now >= local_data.cover_until {
+            local_data.cover_mode = 0;
+        }
+    }
+
+    match local_data.cover_mode {
+        1 | 2 => {
+            let to_cover = local_data.cover_pos - origin;
+            let d = (to_cover.x * to_cover.x + to_cover.y * to_cover.y).sqrt();
+            if d < 60. {
+                // 到位: 贴掩体/绕柱横移保持难打
+                cmd.move_ = Vector3::new(0., local_data.cover_orbit.clamp(-1., 1.), 0.);
+                cmd.buttons &= !(Action::Forward as u32 | Action::Back as u32);
+                return true;
+            }
+            let (fwd, side) = local_dir(origin, target_pos, to_cover);
+            if local_data.cover_mode == 1 && hp_ratio < 0.40 && now >= local_data.cover_next {
+                cmd.buttons |= Action::Duck as u32; // 滑铲缩进
+            }
+            cmd.move_ = Vector3::new(fwd, side, 0.);
+            if fwd > 0.2 {
+                cmd.buttons |= Action::Forward as u32;
+                cmd.buttons &= !(Action::Back as u32);
+            } else if fwd < -0.2 {
+                cmd.buttons |= Action::Back as u32;
+                cmd.buttons &= !(Action::Forward as u32);
+            }
+            local_data.should_recalculate_path = true;
+            true
+        }
+        3 => {
+            // 门框探头: 探出开火 0.48s → 缩回 0.68s
+            if now >= local_data.cover_peek_next {
+                local_data.cover_peek_fire = !local_data.cover_peek_fire;
+                local_data.cover_peek_next =
+                    now + if local_data.cover_peek_fire { 0.48 } else { 0.68 };
+                local_data.cover_orbit = -local_data.cover_orbit;
+            }
+            if local_data.cover_peek_fire {
+                cmd.move_ = Vector3::new(0.20, local_data.cover_orbit * 0.90, 0.);
+                cmd.buttons |= Action::Forward as u32;
+            } else {
+                cmd.move_ = Vector3::new(-0.30, -local_data.cover_orbit * 0.95, 0.);
+                cmd.buttons |= Action::Back as u32;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 世界方向 → 相对「朝目标的水平方向」的 (前, 右) 分量
+fn local_dir(origin: Vector3, target: Vector3, dir: Vector3) -> (f32, f32) {
+    let mut fx = target.x - origin.x;
+    let mut fy = target.y - origin.y;
+    let l = (fx * fx + fy * fy).sqrt();
+    if l < 1. {
+        return (1., 0.);
+    }
+    fx /= l;
+    fy /= l;
+    let (rx, ry) = (-fy, fx);
+    let dl = (dir.x * dir.x + dir.y * dir.y).sqrt();
+    if dl < 1. {
+        return (0., 0.);
+    }
+    let (dx, dy) = (dir.x / dl, dir.y / dl);
+    (
+        (dx * fx + dy * fy).clamp(-1., 1.),
+        (dx * rx + dy * ry).clamp(-1., 1.),
+    )
+}
+
+/// v4.15: 8 方向掩体评分 (能断敌人视线 +45 / 头顶有顶 +24(对泰坦 +50) / 近柱 +22)
+fn pick_best_cover(
+    helper: &CUserCmdHelper,
+    player: &mut CPlayer,
+    origin: Vector3,
+    enemy_pos: Vector3,
+    enemy_is_titan: bool,
+) -> Option<Vector3> {
+    let mut best_score = -9999.0f32;
+    let mut best_pos: Option<Vector3> = None;
+    let enemy_eye = enemy_pos + Vector3::new(0., 0., 50.);
+    let p = player as *mut CPlayer;
+    for i in 0..8 {
+        let ang = i as f32 * std::f32::consts::FRAC_PI_4;
+        let cand = origin + Vector3::new(ang.cos() * 190., ang.sin() * 190., 0.);
+        let (walk, _) = view_rate(
+            helper,
+            origin + Vector3::new(0., 0., 36.),
+            cand + Vector3::new(0., 0., 36.),
+            p,
+            true,
+        );
+        if walk < 0.90 {
+            continue; // 这个方向走不过去
+        }
+        let (frac, _) = view_rate(helper, cand, enemy_eye, p, true);
+        let blocked_from_enemy = frac < 0.93;
+        let (roof, _) = view_rate(helper, cand, cand + Vector3::new(0., 0., 220.), p, true);
+        let has_roof = roof < 0.90;
+        let (pl, _) = view_rate(
+            helper,
+            cand,
+            cand + Vector3::new(-ang.sin() * 110., ang.cos() * 110., 0.),
+            p,
+            true,
+        );
+        let (pr, _) = view_rate(
+            helper,
+            cand,
+            cand + Vector3::new(ang.sin() * 110., -ang.cos() * 110., 0.),
+            p,
+            true,
+        );
+        let near_pillar = pl < 0.90 || pr < 0.90;
+
+        let mut score = 0.0f32;
+        if blocked_from_enemy {
+            score += 45.0;
+        }
+        if has_roof {
+            score += if enemy_is_titan { 50.0 } else { 24.0 };
+        }
+        if near_pillar {
+            score += 22.0;
+        }
+        if score > best_score {
+            best_score = score;
+            best_pos = Some(cand);
+        }
+    }
+    if best_score > 20. { best_pos } else { None }
+}
+
+/// v4.5.6: 开放窗口判定 —— 头顶有顶 + 胸口(36u)被窗台挡住 + 眼高(58u)通透
+fn at_open_window(helper: &CUserCmdHelper, player: &mut CPlayer, origin: Vector3) -> bool {
+    let p = player as *mut CPlayer;
+    let (roof, _) = view_rate(helper, origin, origin + Vector3::new(0., 0., 240.), p, true);
+    if roof >= 0.90 {
+        return false;
+    }
+    let yaw = helper.angles.y.to_radians();
+    let dir = Vector3::new(yaw.cos(), yaw.sin(), 0.);
+    let chest_from = origin + Vector3::new(0., 0., 36.);
+    let (chest, _) = view_rate(
+        helper,
+        chest_from,
+        chest_from + Vector3::new(dir.x * 95., dir.y * 95., 0.),
+        p,
+        true,
+    );
+    let eye_from = origin + Vector3::new(0., 0., 58.);
+    let (eye, _) = view_rate(
+        helper,
+        eye_from,
+        eye_from + Vector3::new(dir.x * 220., dir.y * 220., 0.),
+        p,
+        true,
+    );
+    chest < 0.95 && eye >= 0.95
+}
+
+pub(super) fn titan_engagement_range(class: TC, target_is_titan: bool) -> f32 {
+    let base = match class {
+        TC::Scorch => 180.,
+        TC::Ronin => 180.,
+        TC::Northstar => 650.,
+        TC::Tone => 500.,
+        TC::Legion => 450.,
+        TC::Ion => 420.,
+        TC::Monarch => 430.,
+    };
+    if target_is_titan {
+        base
+    } else {
+        (base * 0.65).max(150.)
+    }
+}
+
+pub(super) fn find_closest_battery(
+    pos: Vector3,
+    helper: &CUserCmdHelper,
+    local_data: &BotData,
+) -> Option<Vector3> {
+    let token = try_refresh_headhunter(helper);
+
+    unsafe { &*HEADHUNTER_DATA.get(token).get() }
+        .batteries
+        .iter()
+        .filter(|this| !is_target_blocked(local_data, **this, helper.globals.curTime))
+        .map(|this| (*this, distance(pos, *this)))
+        .reduce(|closer, other| if closer.1 < other.1 { closer } else { other })
+        .map(|(pos, _)| pos)
+}
+
+pub(super) fn find_closest_hardpoint(
+    pos: Vector3,
+    helper: &CUserCmdHelper,
+    local_data: &BotData,
+) -> Vector3 {
+    let token = try_refresh_headhunter(helper);
+
+    unsafe { &*HEADHUNTER_DATA.get(token).get() }
+        .hardpoints
+        .iter()
+        .filter(|this| !is_target_blocked(local_data, **this, helper.globals.curTime))
+        .map(|this| (*this, distance3(pos, *this)))
+        .reduce(|closer, other| if closer.1 < other.1 { closer } else { other })
+        .map(|(pos, _)| pos)
+        .unwrap_or_else(|| {
+            log::warn!("no hardpoints found");
+            Vector3::ZERO
+        })
+}
+
+fn find_flag_for(
+    team: i32,
+    match_team: bool,
+    player_index: u32,
+    helper: &CUserCmdHelper,
+) -> (Vector3, bool) {
+    let token = try_refresh_ctf(helper);
+
+    unsafe { &*CTF_DATA.get(token).get() }
+        .flags
+        .iter()
+        .find(|(_, flag_team, _)| (*flag_team == team) == match_team)
+        .copied()
+        .map(|(pos, _, parent)| (pos, parent == player_index))
+        .unwrap_or(Default::default())
+}
+
+fn find_base_for(team: i32, match_team: bool, helper: &CUserCmdHelper) -> Vector3 {
+    let token = try_refresh_ctf(helper);
+
+    unsafe { &*CTF_DATA.get(token).get() }
+        .bases
+        .iter()
+        .find(|(_, flag_team)| (*flag_team == team) == match_team)
+        .copied()
+        .map(|(pos, _)| pos)
+        .unwrap_or(Default::default())
+}
+
+fn try_refresh_headhunter(helper: &CUserCmdHelper) -> EngineToken {
+    let token = unsafe { EngineToken::new_unchecked() };
+    let data = unsafe { &mut *HEADHUNTER_DATA.get(token).get() };
+    let mut v = Vector3::ZERO;
+
+    if data.last_checked == helper.globals.frameCount {
+        return token;
+    }
+    data.last_checked = helper.globals.frameCount;
+
+    data.batteries.clear();
+    data.hardpoints.clear(); // hmm
+
+    data.batteries.extend(
+        get_ents_by_class_name(c"item_titan_battery", helper.sv_funcs)
+            .filter(|ent| unsafe { (helper.sv_funcs.get_parent)((*ent).cast_const()).is_null() })
+            .map(|ent| unsafe {
+                // the vtable is the almost the same so it's safe
+                *ent.cast::<CPlayer>()
+                    .as_ref()
+                    .unwrap_unchecked()
+                    .get_origin(&mut v)
+            }),
+    );
+    data.hardpoints.extend(
+        get_ents_by_class_name(c"info_hardpoint", helper.sv_funcs).map(|ent| unsafe {
+            *ent.cast::<CPlayer>()
+                .as_ref()
+                .unwrap_unchecked()
+                .get_origin(&mut v)
+        }),
+    );
+
+    token
+}
+
+fn try_refresh_ctf(helper: &CUserCmdHelper) -> EngineToken {
+    let token = unsafe { EngineToken::new_unchecked() };
+    let data = unsafe { &mut *CTF_DATA.get(token).get() };
+    let mut v = Vector3::ZERO;
+
+    if data.last_checked == helper.globals.frameCount {
+        return token;
+    }
+    data.last_checked = helper.globals.frameCount;
+
+    data.bases.clear();
+    data.flags.clear(); // hmm
+
+    data.bases.extend(
+        get_ents_by_class_name(c"info_spawnpoint_flag", helper.sv_funcs).map(|ent| unsafe {
+            (
+                *ent.as_ref().unwrap_unchecked().get_origin(&mut v),
+                ent.as_ref().unwrap_unchecked().m_iTeamNum,
+            )
+        }),
+    );
+    data.flags.extend(
+        get_ents_by_class_name(c"item_flag", helper.sv_funcs).map(|ent| unsafe {
+            (
+                *ent.as_ref().unwrap_unchecked().get_origin(&mut v),
+                ent.as_ref().unwrap_unchecked().m_iTeamNum,
+                (helper.sv_funcs.get_parent)(ent.cast_const())
+                    .as_ref()
+                    .and_then::<&CPlayer, _>(|parent| parent.dynamic_cast())
+                    .map(|parent| get_player_index(parent) as u32)
+                    .unwrap_or(u32::MAX),
+            )
+        }),
+    );
+
+    token
+}
+
+// fn generate_spread(dir: Vector3) -> Vec<Vector3> {
+//     dbg!("wow");
+//     let dir = normalize(dir);
+//     (0..20i32)
+//         .map(|i| i.saturating_sub(1) as f32)
+//         .map(|i| dir * Vector3::new(i, i, 0.))
+//         .map(|angle| Vector3::new(angle.x.clamp(-10., 10.), angle.y.clamp(-10., 10.), 0.))
+//         .collect()
+// }
+
+#[allow(dead_code)]
+fn generate_spread(dir: Vector3, buffer: &mut [Vector3]) {
+    dbg!("wow");
+    let dir = normalize(dir);
+    let spread = (0..50)
+        .map(|i| i as f32 / 25.)
+        .map(|i| dir * Vector3::new(i, i, 0.))
+        .map(|angle| Vector3::new(angle.x.clamp(-4., 4.), angle.y.clamp(-4., 4.), 0.));
+
+    buffer
+        .iter_mut()
+        .zip(spread)
+        .for_each(|(buffer, offset)| *buffer = offset);
+}
+
+// ---------------- v2 拟人化 (aim / combat movement / 飞天大草) ----------------
+
+fn wrap_yaw_delta(mut d: f32) -> f32 {
+    while d > 180. {
+        d -= 360.;
+    }
+    while d < -180. {
+        d += 360.;
+    }
+    d
+}
+
+/// 拟人化瞄准: 返回 (平滑后的视角, 是否允许扣扳机)
+pub(super) fn human_aim(
+    local_data: &mut BotData,
+    helper: &CUserCmdHelper,
+    origin: Vector3,
+    target: Vector3,
+    target_idx: usize,
+    target_spd: f32,
+    is_titan: bool,
+    target_airborne: bool, // v4.7.1: 目标在空中 (高速空中跟踪惩罚)
+) -> (Vector3, bool) {
+    use std::sync::atomic::Ordering;
+
+    let now = helper.globals.curTime;
+    // v3.8: dt 上限压到 0.025 防弹簧发散(掉帧时 Euler 不稳定)
+    let dt = if local_data.aim_last_time <= 0. {
+        1. / 60.
+    } else {
+        (now - local_data.aim_last_time).clamp(0.001, 0.025)
+    };
+    local_data.aim_last_time = now;
+
+    // v4.7.1 (参考包): 高速空中目标 (速度 > 450u/s 且在空中) → 跟踪增益打折 + 确认延迟加长
+    let fast_air = target_airborne && target_spd > 450.;
+
+    let exact = look_at(origin, target);
+
+    if local_data.aim_target_idx != target_idx {
+        local_data.aim_target_idx = target_idx;
+        local_data.aim_target_since = now;
+        local_data.aim_phase = thread_rng().gen_range(0. .. 6.2831855);
+        local_data.aim_acquire_jit = thread_rng().gen_range(0. .. 0.14); // v4.7.1 确认延迟抖动
+        local_data.aim_vel = Vector3::ZERO; // v3.8 切目标清惯性
+    }
+
+    if !local_data.aim_boot {
+        local_data.aim_boot = true;
+        local_data.aim_cur = exact;
+        local_data.aim_vel = Vector3::ZERO;
+        local_data.aim_goal = exact;
+    }
+
+    // v4.6 受击急转窗口 (反应延迟已过) -> 跳过常规瞄准反应延迟 + 提速甩枪
+    let react_boost = now < local_data.react_until
+        && now - local_data.react_start >= local_data.react_delay;
+    // 反应延迟: 刚看见目标的前 0.18s 只跟旧快照
+    // v4.7.1: 目标确认延迟 0.20~0.34s (基准 + 0~0.14 抖动), 高速空中目标再 +0.10s
+    let air_extra = if fast_air { 0.10 } else { 0.0 };
+    let reaction = if react_boost {
+        0.0
+    } else if is_titan {
+        // v4.22 (参考包 v4.9.2): 泰坦反应延迟与铁驭解耦 (重火力 0.10s / 其他 0.14s)
+        titan_optics(local_data.titan).acquire_delay_s
+    } else {
+        0.30 + local_data.aim_acquire_jit + air_extra
+    }; // v3.8 削弱: 反应 0.18→0.30
+    if now - local_data.aim_target_since >= reaction {
+        local_data.aim_goal = exact;
+    }
+    let mut desired = local_data.aim_goal;
+
+    // 目标越快, 误差放大越多 (低频谐波, 不逐帧随机 -> 镜头不抖)
+    let spd = target_spd;
+    let over = (spd - AIM_PENALTY_VALUE.load(Ordering::Relaxed) as f32).max(0.);
+    let wc = local_data.weapon_class;
+    let noise_base: f32 = match wc {
+        1 => 0.55, // 狙击/DMR
+        2 => 0.75, // 机枪
+        3 => 0.95, // SMG 闪击
+        4 => 1.00, // 霰弹
+        5 => 0.70, // 充能/能量
+        _ => 0.85,
+    };
+    let amp = (if is_titan { 0.35 } else { noise_base }) * (1.0 + (spd / 450.).min(1.5) + over / 400.);
+
+    let raw_desired = desired; // v3.8 开火锥角用无噪声真实目标角
+    let t = now + local_data.aim_phase;
+    let ny = (t * 1.9).sin() * 0.6 + (t * 4.1).sin() * 0.4;
+    let nx = (t * 1.3).sin() * 0.5 + (t * 3.3).sin() * 0.5;
+    desired.y += ny * amp;
+    desired.x += nx * amp * 0.7;
+
+    let err_y = wrap_yaw_delta(desired.y - local_data.aim_cur.y);
+    let err_x = desired.x - local_data.aim_cur.x;
+    let err_len = (err_x * err_x + err_y * err_y).sqrt();
+    let flick = err_len > 7.5;
+    let k_track: f32 = match wc {
+        1 => 110.,
+        2 => 95.,
+        3 => 85.,
+        4 => 85.,
+        5 => 95.,
+        _ => 90.,
+    };
+    let close_range = distance3(origin, target) < 220.;
+    let mut k: f32 = if is_titan {
+        if flick { 90. } else { 45. }
+    } else if flick {
+        if close_range { 150. * 1.4 } else { 150. }
+    } else {
+        k_track
+    };
+    if react_boost {
+        k *= if is_titan { 1.5 } else { 1.9 }; // v4.6 受击急转甩枪
+    }
+    if fast_air {
+        k *= 0.69; // v4.7.1: 高速空中目标跟踪增益打折 (5.2/7.5)
+    }
+    let c = 2. * 0.78 * k.sqrt();
+
+    // v3.8: 4 子步积分防发散
+    let prev_yaw = local_data.aim_cur.y;
+    let prev_pitch = local_data.aim_cur.x;
+    let sub_steps = 4;
+    let sub_dt = dt / sub_steps as f32;
+    let max_w: f32 = if is_titan {
+        // v4.22 (参考包 v4.9.2): 泰坦转枪 320°/s
+        titan_optics(local_data.titan).max_turn_deg_per_sec
+    } else if react_boost {
+        420.
+    } else {
+        250.
+    };
+    for _ in 0..sub_steps {
+        let ey = wrap_yaw_delta(desired.y - local_data.aim_cur.y);
+        let ex = desired.x - local_data.aim_cur.x;
+        local_data.aim_vel.x += (ex * k - local_data.aim_vel.x * c) * sub_dt;
+        local_data.aim_vel.y += (ey * k - local_data.aim_vel.y * c) * sub_dt;
+
+        let w = (local_data.aim_vel.x.powi(2) + local_data.aim_vel.y.powi(2)).sqrt();
+        if w > max_w {
+            let s = max_w / w;
+            local_data.aim_vel.x *= s;
+            local_data.aim_vel.y *= s;
+        }
+
+        local_data.aim_cur.x =
+            (local_data.aim_cur.x + local_data.aim_vel.x * sub_dt).clamp(-89., 89.);
+        local_data.aim_cur.y = wrap_yaw_delta(local_data.aim_cur.y + local_data.aim_vel.y * sub_dt);
+    }
+
+    // v4.7.1 单帧角速度硬钳位 (物理杜绝"抽帧瞬锁"): 常规 260°/s, 受击反打 380°/s
+    {
+        let dt_c = dt.clamp(0.004, 0.033);
+        let max_step = if is_titan {
+            titan_optics(local_data.titan).max_turn_deg_per_sec
+        } else if react_boost {
+            380.
+        } else {
+            260.
+        } * dt_c;
+        let dy = wrap_yaw_delta(local_data.aim_cur.y - prev_yaw);
+        if dy.abs() > max_step {
+            local_data.aim_cur.y = wrap_yaw_delta(prev_yaw + dy.clamp(-max_step, max_step));
+            local_data.aim_vel.y = 0.;
+        }
+        let dp = local_data.aim_cur.x - prev_pitch;
+        if dp.abs() > max_step {
+            local_data.aim_cur.x = prev_pitch + dp.clamp(-max_step, max_step);
+            local_data.aim_vel.x = 0.;
+        }
+    }
+
+    // v3.8: 锥角放宽(修"看到不开枪") + 用无噪声真实角判
+    let remain_true = ((raw_desired.x - local_data.aim_cur.x).powi(2)
+        + wrap_yaw_delta(raw_desired.y - local_data.aim_cur.y).powi(2))
+    .sqrt();
+    let cone: f32 = if is_titan {
+        // v4.22 (参考包 v4.9.1): 压制态把开火锥角放宽 (legion 8.5 / 其他 6.5, 压制 +1.2 ≥7.5)
+        // v5.3 (参考包 legion_aim v5.1): 军团改吃动态锥角 3.6~4.6 (titan_aim_cone, 0=用默认 8.5)
+        let dynamic = local_data.titan_aim_cone > 0.0;
+        let base = if dynamic {
+            local_data.titan_aim_cone
+        } else {
+            titan_optics(local_data.titan).fire_cone_deg
+        };
+        if local_data.titan_widen_cone {
+            if dynamic {
+                base + 0.8 // 收紧后只轻放宽, 不许被 7.5 下限打回原形
+            } else {
+                (base + 1.2).max(7.5)
+            }
+        } else {
+            base
+        }
+    } else {
+        match wc {
+            1 => 2.8,
+            2 => 4.2,
+            3 => 5.5,
+            4 => 7.0,
+            5 => 3.5,
+            _ => 4.5,
+        }
+    };
+
+    // v4.7.1 视觉死角门控: 目标不在正面 ±55°(水平)/±42°(垂直) 内不开火 (受击反打除外)
+    let off_yaw = wrap_yaw_delta(raw_desired.y - local_data.aim_cur.y).abs();
+    let off_pitch = (raw_desired.x - local_data.aim_cur.x).abs();
+    let (aim_hfov, aim_vfov, blind_ok) = if is_titan {
+        let o = titan_optics(local_data.titan);
+        // v4.22 (参考包 v4.9.2): 900u 内刚被打过 → 无视死角立刻转
+        let b = distance3(origin, target) <= o.ignore_blindspot_on_fire_dist
+            && local_data.titan_recent_dmg > 0.05;
+        (o.half_hfov_deg, o.half_vfov_deg, b)
+    } else {
+        (55.0, 42.0, false)
+    };
+    let in_fov = off_yaw <= aim_hfov && off_pitch <= aim_vfov;
+
+    (
+        local_data.aim_cur,
+        remain_true <= cone && (in_fov || react_boost || blind_ok),
+    )
+}
+
+const DIVE_MIN_DIST: f32 = 240.;
+const DIVE_MAX_DIST: f32 = 1100.;
+
+/// 交火走位: 全速 + 抖步变向 + 滑铲跳 + 飞天大草(起跳+二段跳扑脸) + 空中侧移
+fn human_combat_move(
+    cmd: &mut CUserCmd,
+    local_data: &mut BotData,
+    helper: &CUserCmdHelper,
+    player: &mut CPlayer,
+    engage_dist: f32,
+    visible: bool,
+    target_pos: Vector3,
+) {
+    let now = helper.globals.curTime;
+    let mut rng = thread_rng();
+
+    // v3.7 A-Wall 展开期间: 站盾后不抖步, 只瞄准开火
+    if now < local_data.awall_until {
+        cmd.move_ = Vector3::ZERO;
+        return;
+    }
+
+    // v3.7 激素拳皇: 带 Stim 的 bot 见人就开激素扑脸, ≤185u 强制出拳(并清 Attack 防止开火吞拳)
+    let has_stim = lookup_ent(player.m_inventory.offhandWeapons[1], helper.sv_funcs)
+        .and_then(|ent| get_weaponx_name(ent, helper.sv_funcs))
+        .map(|n| n == "mp_ability_heal")
+        .unwrap_or(false);
+    if has_stim && visible {
+        if engage_dist > 300. && engage_dist < 1200. && now >= local_data.ability_next {
+            cmd.buttons |= Action::OffHand1 as u32;
+            local_data.ability_next = now + 4.5; // v3.8 削弱: 2.5→4.5
+        }
+        if engage_dist <= 170. && now >= local_data.melee_next {
+            cmd.buttons |= Action::Melee as u32;
+            cmd.buttons &= !(Action::Attack as u32);
+            local_data.melee_next = now + 0.9; // v3.8 削弱: 0.45→0.9
+        }
+    }
+
+    // 抖步: 换向间隔 0.28~0.68s, 绝不用固定节奏
+    if local_data.strafe_dir == 0. || now >= local_data.strafe_next {
+        local_data.strafe_dir = if local_data.strafe_dir == 0. {
+            if rng.gen_bool(0.5) { 1. } else { -1. }
+        } else {
+            -local_data.strafe_dir
+        };
+        local_data.strafe_next = now + 0.28 + rng.gen_range(0. .. 0.4);
+    }
+
+    let on_ground =
+        unsafe { (helper.sv_funcs.is_on_ground)(nudge_type::<&CBaseEntity>(player)) } != 0;
+
+    // 水平速度 (滑铲跳 / 起跳时机用)
+    let mut vv = Vector3::ZERO;
+    let vel = get_velocity_vector(helper, player, &mut vv);
+    let speed = (vel.x * vel.x + vel.y * vel.y).sqrt();
+    mob_sample(local_data, now, !on_ground, speed);
+
+    // ---- 滑铲跳: 跑起来后蹲一下再跳, 保住动量 (v3.9.1: 头顶矮顶不跳) ----
+    let mut hov = Vector3::ZERO;
+    let horigin = unsafe { *player.get_origin(&mut hov) };
+    let head_low = head_blocked(helper, player, horigin);
+
+    // ---- v4.1 交火紧急躲枪线: 被瞄(敌人视角朝我 <8°) 或 被真实打中 -> 急停 + 横向突进 + 偶尔跳/滑铲穿准星, 不停火 ----
+    if visible && engage_dist < 1400. {
+        if now >= local_data.evade_next {
+            local_data.evade_next = now + 0.30;
+            let mut aimed = false;
+            for t in enemy_player_iterator(player.m_iTeamNum, helper) {
+                let mut vv2 = Vector3::ZERO;
+                let tpos = unsafe { *t.get_origin(&mut vv2) };
+                if distance(horigin, tpos) > 1500. {
+                    continue;
+                }
+                let view = unsafe { *(helper.sv_funcs.view_angles)(t, &mut vv2) };
+                let to_me = horigin - tpos;
+                let dir = to_me.y.atan2(to_me.x).to_degrees();
+                if wrap_yaw_delta(view.y - dir).abs() < 8. {
+                    aimed = true;
+                    break;
+                }
+            }
+            if !aimed {
+                let hpk = script_aggro_hints(now);
+                let my_idx = get_player_index(player);
+                for (hk, hidx, hteam) in hpk.tokens.iter() {
+                    if *hk == 5 && *hidx == my_idx && *hteam as usize != my_idx {
+                        aimed = true; // dmg 归因: 刚才有人打我
+                        break;
+                    }
+                }
+            }
+            if aimed && now >= local_data.evade_until {
+                local_data.evade_dir = if rng.gen_bool(0.5) { 1. } else { -1. };
+                local_data.evade_until = now + rng.gen_range(0.28 .. 0.50);
+            }
+        }
+        if now < local_data.evade_until {
+            cmd.move_ = Vector3::new(0.0, local_data.evade_dir, 0.);
+            if on_ground {
+                cmd.buttons |= Action::Forward as u32;
+                if !head_low && rng.gen_bool(0.35) {
+                    cmd.buttons |= Action::Jump as u32;
+                    cmd.move_.z = 1.0;
+                    local_data.last_jump_time = now;
+                    local_data.double_jumped = false;
+                    local_data.evade_until = now; // 跳一次就结束这段突进
+                } else if rng.gen_bool(0.35) {
+                    cmd.buttons |= Action::Duck as u32; // 矮身滑铲穿准星下
+                }
+            }
+            if now - local_data.last_path_tick >= 0.40
+                && distance3(local_data.last_path_target, target_pos) > 160.
+            {
+                local_data.should_recalculate_path = true;
+                local_data.last_path_tick = now;
+                local_data.last_path_target = target_pos;
+            }
+            return;
+        }
+    }
+
+    // ---- v4.1 滑铲状态机 (交火里): 跑起来 Duck 滑 0.30~0.55s 低轮廓, 头顶没挡就跳出去接滑铲跳 ----
+    if on_ground && speed > 260. {
+        if local_data.slide_until == 0. && now >= local_data.slide_next {
+            local_data.slide_until = now + rng.gen_range(0.30 .. 0.55);
+            local_data.slide_next = now + rng.gen_range(1.0 .. 1.8);
+        }
+        if now < local_data.slide_until {
+            cmd.buttons |= Action::Duck as u32 | Action::Forward as u32;
+            cmd.move_.x = 1.0;
+            local_data.mob_slide_ok = local_data.mob_slide_ok.saturating_add(1);
+        } else if local_data.slide_until != 0. {
+            local_data.slide_until = 0.;
+            if !head_low {
+                cmd.buttons |= Action::Jump as u32;
+                cmd.move_.z = 1.0;
+                local_data.last_jump_time = now;
+                local_data.double_jumped = false;
+            }
+        }
+    } else if local_data.slide_until != 0. && now >= local_data.slide_until {
+        local_data.slide_until = 0.;
+    }
+
+    // ---- 飞天大草: 距离够近就起跳 -> 0.22s 后二段跳 -> 空中侧移扑脸, 落地/超时收 ----
+    if local_data.dive_next == 0. {
+        local_data.dive_next = now + rng.gen_range(2.5 .. 5.5);
+    }
+    if on_ground
+        && !head_low
+        && local_data.dive_start <= 0.
+        && now >= local_data.dive_next
+        && engage_dist > DIVE_MIN_DIST
+        && engage_dist < DIVE_MAX_DIST
+    {
+        local_data.dive_start = now;
+        local_data.dive_stage = 0;
+        local_data.dive_next = now + rng.gen_range(7. .. 12.);
+        cmd.buttons |= Action::Jump as u32;
+        cmd.move_.z = 1.0;
+    }
+    if local_data.dive_start > 0. {
+        let t = now - local_data.dive_start;
+        if !on_ground && local_data.dive_stage == 0 && t >= 0.22 {
+            local_data.dive_stage = 1;
+            cmd.buttons |= Action::Jump as u32;
+            cmd.move_.z = 1.0;
+        }
+        if t > 1.8 || (on_ground && t > 0.4) {
+            local_data.dive_start = 0.;
+            local_data.dive_stage = 0;
+        }
+    }
+
+    if on_ground {
+        cmd.move_ = Vector3::new(1., local_data.strafe_dir, 0.);
+        cmd.buttons |= Action::Forward as u32;
+
+        if local_data.jump_next <= 0. {
+            local_data.jump_next = now + rng.gen_range(0.8 .. 2.2);
+        }
+        if now >= local_data.jump_next {
+            if !head_low {
+                cmd.buttons |= Action::Jump as u32;
+                cmd.move_.z = 1.0;
+            }
+            local_data.jump_next = now + rng.gen_range(1.4 .. 3.2);
+        }
+    } else {
+        // 空中: 松开前进, 用侧移 (air strafe 近似) 保持动量
+        cmd.move_ = Vector3::new(0., local_data.strafe_dir, 0.);
+
+        // v3 踩墙 (Wallkick): 空中左右 70u 探到墙 → 朝墙贴 + 按跳蹬墙
+        let yaw = helper.angles.y.to_radians();
+        let rx = -yaw.sin();
+        let ry = yaw.cos();
+        let mut ov = Vector3::ZERO;
+        let origin = unsafe { *player.get_origin(&mut ov) };
+        let probe_r = origin + Vector3::new(rx * 70., ry * 70., 0.);
+        let probe_l = origin - Vector3::new(rx * 70., ry * 70., 0.);
+        let (fr, _) = view_rate(helper, origin, probe_r, player, false);
+        let (fl, _) = view_rate(helper, origin, probe_l, player, false);
+        let wall_left = fl < 0.98;
+        let wall_right = fr < 0.98;
+
+        // v3.8 前墙堵死且掉速 -> 朝空旷侧后撤起跳脱离, 不再往墙角里压
+        let (ff, _) = view_rate(
+            helper,
+            origin,
+            origin + Vector3::new(yaw.cos() * 55., yaw.sin() * 55., 0.),
+            player,
+            false,
+        );
+        if ff < 0.72 && speed < 90. {
+            let escape_side = if fl > fr { -1. } else { 1. };
+            cmd.move_ = Vector3::new(-0.35, escape_side, 1.);
+            cmd.buttons |= Action::Jump as u32;
+            local_data.wall_jump_next = now + 0.45;
+        } else if wall_left || wall_right {
+            local_data.wall_side = if wall_right { 1. } else { -1. };
+            cmd.move_ = Vector3::new(0., local_data.wall_side, 0.);
+            if local_data.wall_jump_next == 0. || now >= local_data.wall_jump_next {
+                cmd.buttons |= Action::Jump as u32;
+                cmd.move_.z = 1.0;
+                local_data.wall_jump_next = now + rng.gen_range(0.35 .. 0.7);
+            }
+        }
+    }
+
+    // v3 甩勾爪: 目标还远(>850u) 且冷却到 → 按技能键(OffHand1)拉近
+    if engage_dist > 850. && now >= local_data.ability_next {
+        if let Some(name) = lookup_ent(player.m_inventory.offhandWeapons[1], helper.sv_funcs)
+            .and_then(|ent| get_weaponx_name(ent, helper.sv_funcs))
+        {
+            if name == "mp_ability_grapple" && rng.gen_bool(0.5) {
+                cmd.buttons |= Action::OffHand1 as u32;
+                local_data.ability_next = now + rng.gen_range(2.5 .. 4.5);
+            }
+        }
+    }
+
+    // v3.8: 重算路径节流 (0.40s + 目标移动 160u 才重算), 不再每 tick 强制
+    if now - local_data.last_path_tick >= 0.40
+        && distance3(local_data.last_path_target, target_pos) > 160.
+    {
+        local_data.should_recalculate_path = true;
+        local_data.last_path_tick = now;
+        local_data.last_path_target = target_pos;
+    }
+}
+
+/// 主武器分类: 0 默认 / 1 狙击DMR / 2 机枪A盾 / 3 SMG闪击 / 4 霰弹 / 5 充能能量
+fn classify_weapon(name: &str) -> u8 {
+    match name {
+        "mp_weapon_sniper" | "mp_weapon_dmr" | "mp_weapon_doubletake" | "mp_weapon_g2" => 1,
+        "mp_weapon_lmg" | "mp_weapon_esaw" | "mp_weapon_pulse_lmg" | "mp_weapon_vinson"
+        | "mp_weapon_rspn101" | "mp_weapon_hemlok" => 2,
+        "mp_weapon_r97" | "mp_weapon_car" | "mp_weapon_alternator_smg"
+        | "mp_weapon_hemlok_smg" => 3,
+        "mp_weapon_shotgun" | "mp_weapon_mastiff" => 4,
+        "mp_weapon_epg" | "mp_weapon_smr" | "mp_weapon_softball" | "mp_weapon_lstar" => 5,
+        _ => 0,
+    }
+}
+
+/// L1.5 轻量仇恨表: 按分数选目标(而不是最近)
+/// 分数 = 100/(1+d/600) + 残血补刀25 + 正在瞄我30 + 骑友方泰坦90, 切目标要高出 12 分
+fn aggro_pick_target<'a>(
+    origin: Vector3,
+    team: i32,
+    helper: &'a CUserCmdHelper,
+    local_data: &mut BotData,
+    shared_data: &mut BotShared,
+    my_index: usize,
+) -> Option<&'a mut CPlayer> {
+    let now = helper.globals.curTime;
+    let mut vv = Vector3::ZERO;
+
+    // 先收集友方泰坦位置(用来判断敌人是否在骑乘队友)
+    let mut ally_titans: Vec<Vector3> = Vec::new();
+    for i in 0..32i32 {
+        let maybe = unsafe { (helper.sv_funcs.get_player_by_index)(i + 1).as_mut() };
+        if let Some(p) = maybe {
+            if p.m_iTeamNum == team {
+                let is_t = unsafe { (helper.sv_funcs.is_titan)(nudge_type::<&CBaseEntity>(p)) };
+                let alive =
+                    unsafe { (helper.sv_funcs.is_alive)(nudge_type::<&CBaseEntity>(p)) } != 0;
+                if is_t && alive {
+                    ally_titans.push(unsafe { *p.get_origin(&mut vv) });
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<(f32, usize, &'a mut CPlayer)> = Vec::new();
+
+    // v3.6 脚本仇恨提示: 击杀队友的复仇目标 / CTF 扛旗手
+    let hints_pack = script_aggro_hints(now);
+    let hints = &hints_pack.tokens;
+
+    // v3.1: 模式目标倍率 (CTF 扛我旗的敌人 / 站在点里的敌人)
+    let ctf_token = try_refresh_ctf(helper);
+    let ctf_carriers: Vec<u32> = unsafe { &*CTF_DATA.get(ctf_token).get() }
+        .flags
+        .iter()
+        .filter(|(_, flag_team, carrier)| *flag_team != team && *carrier != u32::MAX)
+        .map(|(_, _, carrier)| *carrier)
+        .collect();
+    let hh_token = try_refresh_headhunter(helper);
+    let hardpoint_pts: Vec<Vector3> =
+        unsafe { &*HEADHUNTER_DATA.get(hh_token).get() }.hardpoints.clone();
+
+    for t in enemy_player_iterator(team, helper) {
+        let is_t = unsafe { (helper.sv_funcs.is_titan)(nudge_type::<&CBaseEntity>(t)) };
+        if is_t {
+            continue; // 泰坦目标交给离线版原有泰坦优先逻辑, 这里只管铁驭
+        }
+        let pos = unsafe { *t.get_origin(&mut vv) };
+        let tidx = get_player_index(t);
+        if is_target_blocked(local_data, pos, now) {
+            continue;
+        }
+        let d = distance(origin, pos);
+        let mut score = 100. / (1. + d / 600.);
+
+        let hp = t.m_iHealth;
+        if (hp as f32) < 35. {
+            score += 25.;
+        }
+
+        if d < 1600. {
+            let view = unsafe { *(helper.sv_funcs.view_angles)(t, &mut vv) };
+            let to_me = origin - pos;
+            let dir = to_me.y.atan2(to_me.x).to_degrees();
+            if wrap_yaw_delta(view.y - dir).abs() < 8. {
+                score += 30.;
+            }
+        }
+
+        if !ally_titans.is_empty() {
+            for tp in ally_titans.iter() {
+                if distance(pos, *tp) < 320. {
+                    score += 90.;
+                    break;
+                }
+            }
+        }
+
+        // 模式目标倍率
+        if ctf_carriers.contains(&(tidx as u32)) {
+            score *= 2.4;
+        }
+        if hardpoint_pts.iter().any(|hp| distance(pos, *hp) < 160.) {
+            score *= 1.7;
+        }
+
+        // v3.6 脚本提示: 击杀者复仇 ×1.65 (victimTeam==本队才生效) / 扛旗手 ×4.0
+        for (hk, hidx, hteam) in hints.iter() {
+            if *hidx != tidx {
+                continue;
+            }
+            match hk {
+                1 => {
+                    if *hteam == team {
+                        score *= 1.65;
+                    }
+                }
+                2 => score *= 4.0, // CTF 扛旗手
+                3 => {
+                    if *hteam != team {
+                        score *= 2.6; // MFD 对面被标记者
+                    }
+                }
+                4 => {
+                    if d > 280. {
+                        score *= 0.25; // 隐身目标: 找不到就别追
+                    }
+                }
+                5 => {
+                    // 真实伤害归因: 打我的人 (hint: victim=我, attacker=hidx)
+                    if *hidx == my_index && *hteam as usize == tidx {
+                        score *= 1.7;
+                    }
+                }
+                6 => {
+                    // 赏金: 1 + min(bonus/500, 0.8)
+                    if *hidx == tidx {
+                        score *= 1.0 + (*hteam as f32 / 500.).min(0.8);
+                    }
+                }
+                7 => {
+                    // 精确 Rodeo: 正在骑友方泰坦的人
+                    if *hidx == tidx {
+                        score *= 2.2;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 团队黑板: 已经被队友认领的目标降权, 车队不会全扑一个人
+        if tidx < shared_data.claimed_targets.len() {
+            let (until, owner) = shared_data.claimed_targets[tidx];
+            if now < until && owner as usize != my_index && tidx != local_data.aggro_idx {
+                score *= 0.4;
+            }
+        }
+
+        candidates.push((score, tidx, t));
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut chosen = 0usize;
+    if let Some(cur) = candidates.iter().position(|c| c.1 == local_data.aggro_idx) {
+        if candidates[cur].0 + 12. > candidates[0].0 {
+            chosen = cur;
+        }
+    }
+
+    local_data.aggro_idx = candidates[chosen].1;
+    local_data.aggro_score = candidates[chosen].0;
+    local_data.aggro_time = now;
+
+    // 认领 4s (对应文档 claimed_tasks TTL 4.0s)
+    let chosen_idx = candidates[chosen].1;
+    if chosen_idx < shared_data.claimed_targets.len() {
+        shared_data.claimed_targets[chosen_idx] = (now + 4.0, my_index as u32);
+    }
+
+    Some(candidates.swap_remove(chosen).2)
+}
+
+// ---------------- v3.5 PvE: 打边境防御的 AI 波次 (npc_titan / grunt / spectre ...) ----------------
+
+fn pve_targets_enabled(now: f32) -> bool {
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+
+    static CACHE: OnceLock<Mutex<(f32, bool)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((-1.0, false)));
+    let mut c = cache.lock();
+    if c.0 < 0. || now - c.0 >= 1.0 {
+        let enabled = ConVarStruct::find_convar_by_name(
+            "tf2bot_pve_targets",
+            unsafe { EngineToken::new_unchecked() },
+        )
+        .map(|cv| cv.get_value_string().trim() == "1")
+        .unwrap_or(false);
+        *c = (now, enabled);
+    }
+    c.1
+}
+
+fn npc_combat(
+    player: &mut CPlayer,
+    helper: &CUserCmdHelper,
+    local_data: &mut BotData,
+    origin: Vector3,
+    is_titan: bool,
+) -> Option<CUserCmd> {
+    let team = player.m_iTeamNum;
+    let mut vv = Vector3::ZERO;
+
+    let classes: [&std::ffi::CStr; 8] = [
+        c"npc_titan",
+        c"npc_super_spectre",
+        c"npc_spectre",
+        c"npc_soldier",
+        c"npc_stalker",
+        c"npc_drone",
+        c"npc_turret_sentry",
+        c"npc_prowler",
+    ];
+    let weights: [f32; 8] = [1.8, 1.35, 1.0, 0.5, 0.8, 0.7, 1.1, 1.0];
+
+    let mut best: Option<(f32, Vector3)> = None;
+    for (cls, w) in classes.iter().zip(weights.iter()) {
+        for ent in get_ents_by_class_name(cls, helper.sv_funcs) {
+            let e = unsafe { ent.cast::<CPlayer>().as_ref() };
+            let Some(e) = e else { continue };
+            if e.m_iHealth <= 0 || e.m_iTeamNum == team || e.m_iTeamNum == 0 {
+                continue;
+            }
+            let pos = unsafe { *e.get_origin(&mut vv) };
+            let d = distance(origin, pos);
+            if d > 3000. {
+                continue;
+            }
+            let ent_idx = unsafe { (*ent).m_entIndex } as usize;
+            let mut ww = *w;
+            for (hk, hidx, hval) in script_aggro_hints(helper.globals.curTime).tokens.iter() {
+                if *hidx != ent_idx {
+                    continue;
+                }
+                match hk {
+                    8 => ww *= 1.4, // Doomed 泰坦
+                    9 => {
+                        ww *= match *hval {
+                            1 => 2.10, // 核弹泰坦
+                            2 => 1.90, // 电弧浪人
+                            3 => 1.75, // 迫击炮
+                            4 => 1.55, // 狙击
+                            _ => 1.0,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let score = (140. / (1. + d / 800.)) * ww;
+            if best.map(|(bs, _)| score > bs).unwrap_or(true) {
+                best = Some((score, pos));
+            }
+        }
+    }
+
+    let (_, target_pos) = best?;
+    let dist = distance3(origin, target_pos);
+
+    let mut cmd = CUserCmd::new_basic_move(Vector3::ZERO, 0, helper);
+
+    // 看得见才开枪 (trace 无遮挡)
+    let (frac, _) = view_rate(helper, origin, target_pos, player, false);
+    if frac > 0.99 {
+        let (aim_angles, can_fire) =
+            human_aim(local_data, helper, origin, target_pos, 999, 0., is_titan, false);
+        cmd.world_view_angles.x = aim_angles.x;
+        cmd.world_view_angles.y = aim_angles.y;
+        cmd.world_view_angles.z = 0.;
+        if can_fire {
+            cmd.buttons |= Action::Zoom as u32;
+            if helper.globals.frameCount / 2 % 4 != 0 {
+                cmd.buttons |= Action::Attack as u32;
+            }
+        }
+    }
+
+    if !is_titan {
+        human_combat_move(&mut cmd, local_data, helper, player, dist, frac > 0.99, target_pos);
+    }
+
+    Some(cmd)
+}
+
+/// v3.6 读脚本 `TF2BOT_OfflineAggroHints()` 返回的提示串, 1s 缓存
+/// 格式 "r:<killerIdx>:<victimTeam>;f:<carrierIdx>:0;"
+#[derive(Clone, Default)]
+struct ScriptHints {
+    tokens: Vec<(u8, usize, i32)>,
+    kills: Vec<(usize, i32)>, // v4.1: 每个 bot 的击杀数 (gnut token "kills:idx:n")
+    smokes: Vec<(f32, f32, f32)>,
+    anchors: Vec<(f32, f32, f32)>, // v3.9.1: 预烘焙勾爪锚点 (map_routes_*.json -> gnut 回填)
+    mapname: String,                // v47: gnut token "mp:<map>" (用来加载 tf2bot_mobility/<map>.txt)
+}
+
+fn script_aggro_hints(now: f32) -> ScriptHints {
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+
+    static CACHE: OnceLock<Mutex<(f32, ScriptHints)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((-1.0, ScriptHints::default())));
+    let mut c = cache.lock();
+    if c.0 < 0. || now - c.0 >= 1.0 {
+        let mut sh = ScriptHints::default();
+        let sqvm = SQVM_SERVER
+            .get(unsafe { EngineToken::new_unchecked() })
+            .borrow();
+        if let Some(sqvm) = sqvm.as_ref() {
+            if let Ok(s) = call_sq_function::<String, _>(
+                *sqvm,
+                SQFUNCTIONS.server.wait(),
+                "TF2BOT_OfflineAggroHints",
+                (),
+            ) {
+                for tok in s.split(';') {
+                    let parts: Vec<&str> = tok.split(':').collect();
+                    if parts.len() == 2 && parts[0] == "mp" {
+                        sh.mapname = parts[1].to_string();
+                        continue;
+                    }
+                    if parts.len() >= 4 && parts[0] == "sm" {
+                        if let (Ok(x), Ok(y), Ok(z)) = (
+                            parts[1].parse::<f32>(),
+                            parts[2].parse::<f32>(),
+                            parts[3].parse::<f32>(),
+                        ) {
+                            sh.smokes.push((x, y, z));
+                        }
+                        continue;
+                    }
+                    if parts.len() >= 4 && parts[0] == "an" {
+                        if let (Ok(x), Ok(y), Ok(z)) = (
+                            parts[1].parse::<f32>(),
+                            parts[2].parse::<f32>(),
+                            parts[3].parse::<f32>(),
+                        ) {
+                            sh.anchors.push((x, y, z));
+                        }
+                        continue;
+                    }
+                    if parts.len() == 2 && parts[0] == "ep" {
+                        sh.tokens.push((10u8, 1usize, parts[1].parse::<i32>().unwrap_or(1)));
+                        continue;
+                    }
+                    if parts.len() >= 3 && parts[0] == "kills" {
+                        if let (Ok(i), Ok(c)) =
+                            (parts[1].parse::<usize>(), parts[2].parse::<i32>())
+                        {
+                            sh.kills.push((i, c));
+                        }
+                        continue;
+                    }
+                    if parts.len() < 3 {
+                        continue;
+                    }
+                    let kind = match parts[0] {
+                        "r" => 1u8,
+                        "f" => 2u8,
+                        "m" => 3u8,
+                        "c" => 4u8,
+                        "dmg" => 5u8,
+                        "b" => 6u8,
+                        "rd" => 7u8,
+                        "dm" => 8u8,
+                        "fd" => 9u8,
+                        _ => continue,
+                    };
+                    if let (Ok(i), Ok(t)) = (parts[1].parse::<usize>(), parts[2].parse::<i32>()) {
+                        sh.tokens.push((kind, i, t));
+                    }
+                }
+            }
+        }
+        *c = (now, sh);
+    }
+    c.1.clone()
+}
+
+fn point_to_segment_dist(p: Vector3, a: Vector3, b: Vector3) -> f32 {
+    let ab = Vector3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+    let ab_len2 = ab.x * ab.x + ab.y * ab.y + ab.z * ab.z;
+    if ab_len2 <= 1e-4 {
+        return distance3(p, a);
+    }
+    let apx = p.x - a.x;
+    let apy = p.y - a.y;
+    let apz = p.z - a.z;
+    let t = ((apx * ab.x + apy * ab.y + apz * ab.z) / ab_len2).clamp(0., 1.);
+    let proj = Vector3::new(a.x + ab.x * t, a.y + ab.y * t, a.z + ab.z * t);
+    distance3(p, proj)
+}
+
+fn blocked_by_smoke(a: Vector3, b: Vector3, smokes: &[(f32, f32, f32)]) -> bool {
+    for (x, y, z) in smokes {
+        if point_to_segment_dist(Vector3::new(*x, *y, *z), a, b) < 220. {
+            return true;
+        }
+    }
+    false
+}
+
+/// v3.8: 看不见目标但距离近时, 沿路侧移 + 偶发跳 (别站着或一直直线)
+#[allow(dead_code)]
+fn human_path_jink(cmd: &mut CUserCmd, local_data: &mut BotData, helper: &CUserCmdHelper) {
+    let now = helper.globals.curTime;
+    let mut rng = thread_rng();
+    if local_data.strafe_dir == 0. || now >= local_data.strafe_next {
+        local_data.strafe_dir = if local_data.strafe_dir == 0. {
+            if rng.gen_bool(0.5) { 1. } else { -1. }
+        } else {
+            -local_data.strafe_dir
+        };
+        local_data.strafe_next = now + 0.32 + rng.gen_range(0. .. 0.45);
+    }
+    if cmd.move_.x > 0.5 && cmd.move_.y.abs() < 0.01 {
+        cmd.move_.y = local_data.strafe_dir * 0.7;
+    }
+    if local_data.jump_next <= 0. {
+        local_data.jump_next = now + rng.gen_range(1.0 .. 2.5);
+    }
+    if now >= local_data.jump_next {
+        cmd.buttons |= Action::Jump as u32;
+        cmd.move_.z = 1.0;
+        local_data.jump_next = now + rng.gen_range(1.6 .. 3.2);
+    }
+}
+
+// ---------------- v3.9 全局 3D 机动 (SlideHop / 联动 yaw 的 AirStrafe / 抬头找钩爪锚点) ----------------
+
+#[derive(Default)]
+struct MobAgg {
+    samples: u64,
+    air: u64,
+    peak: f32,
+    last_log: f32,
+}
+
+fn mob_sample(local_data: &mut BotData, now: f32, airborne: bool, speed: f32) {
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+
+    local_data.mob_samples = local_data.mob_samples.saturating_add(1);
+    if airborne {
+        local_data.mob_air_samples = local_data.mob_air_samples.saturating_add(1);
+    }
+    if speed > local_data.mob_peak_spd {
+        local_data.mob_peak_spd = speed;
+    }
+
+    static AGG: OnceLock<Mutex<MobAgg>> = OnceLock::new();
+    let agg = AGG.get_or_init(|| Mutex::new(MobAgg::default()));
+    let mut g = agg.lock();
+    g.samples += 1;
+    if airborne {
+        g.air += 1;
+    }
+    if speed > g.peak {
+        g.peak = speed;
+    }
+    if g.last_log <= 0. {
+        g.last_log = now;
+    } else if now - g.last_log >= 30. {
+        g.last_log = now;
+        let air_ratio = if g.samples > 0 {
+            g.air as f64 / g.samples as f64
+        } else {
+            0.
+        };
+        log::info!(
+            "TF2BOT mob: air_ratio {:.2} / peak_spd {:.0} / grapple_ok {} / slide_ok {} / zipline_ok {} / bhop_ok {}",
+            air_ratio,
+            g.peak,
+            local_data.mob_grapple_ok,
+            local_data.mob_slide_ok,
+            local_data.mob_zipline_ok,
+            local_data.mob_bhop_ok
+        );
+        if g.samples > 20000 {
+            g.samples = 0;
+            g.air = 0;
+            g.peak = 0.;
+        }
+    }
+}
+
+fn normalize_xy(v: Vector3) -> Vector3 {
+    let l = (v.x * v.x + v.y * v.y).sqrt();
+    if l < 1e-3 {
+        return Vector3::new(1., 0., 0.);
+    }
+    Vector3::new(v.x / l, v.y / l, 0.)
+}
+
+/// v4.1 地图滑索节点 (试多个候选类名, 5s 缓存, 只给"贴上去挂"用)
+fn zipline_nodes(now: f32, helper: &CUserCmdHelper) -> Vec<Vector3> {
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+
+    static CACHE: OnceLock<Mutex<(f32, Vec<Vector3>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new((-1.0, Vec::new())));
+    let mut c = cache.lock();
+    if c.0 < 0. || now - c.0 >= 5.0 {
+        c.0 = now;
+        c.1.clear();
+        let mut v = Vector3::ZERO;
+        for name in [
+            c"func_zipline",
+            c"prop_zipline",
+            c"mp_zipline",
+            c"zipline",
+            c"info_zipline",
+            c"zipline_anchor",
+            c"func_zipline_end",
+            c"mp_zipline_start",
+            c"mp_zipline_end",
+            c"zipline_start",
+            c"zipline_end",
+            c"zipline_rope",
+            c"prop_zipline_anchor",
+            c"info_zipline_endpoint",
+            c"trigger_zipline",
+            c"func_zipline_node",
+            c"info_zipline_node",
+            c"npc_zipline",
+        ] {
+            for ent in get_ents_by_class_name(name, helper.sv_funcs) {
+                if let Some(e) = unsafe { ent.cast::<CPlayer>().as_ref() } {
+                    c.1.push(unsafe { *e.get_origin(&mut v) });
+                }
+            }
+        }
+        if !c.1.is_empty() {
+            log::info!("TF2BOT zipline nodes: {}", c.1.len());
+        }
+    }
+    c.1.clone()
+}
+
+/// v3.9 全局 3D 机动控制器: 赶路 / 绕后 / 冲战线 / 追杀 都调 (不只交火分支)
+/// v3.9.1: 头顶 72u 净空检测 (卡天花板根源: 矮顶下也按 Jump)
+fn head_blocked(helper: &CUserCmdHelper, player: &mut CPlayer, origin: Vector3) -> bool {
+    let (f, _) = view_rate(helper, origin, origin + Vector3::new(0., 0., 72.), player, false);
+    f < 0.90
+}
+
+pub(super) fn mobility_tick(
+    cmd: &mut CUserCmd,
+    local_data: &mut BotData,
+    helper: &CUserCmdHelper,
+    player: &mut CPlayer,
+    goal_pos: Vector3,
+    is_titan: bool,
+    allow_yaw: bool,
+) {
+    if is_titan {
+        return;
+    }
+    let now = helper.globals.curTime;
+    if now < local_data.awall_until {
+        return;
+    }
+
+    let mut ov = Vector3::ZERO;
+    let origin = unsafe { *player.get_origin(&mut ov) };
+    let dist_to_goal = distance3(origin, goal_pos);
+
+    // v47: 高精度静态表 (60u 格): 禁跳格 / 膝高小障碍 / 滑铲跳直线段
+    let mob = {
+        let mpn = script_aggro_hints(now).mapname.clone();
+        mob_probe(&mpn, origin)
+    };
+
+    let on_ground =
+        unsafe { (helper.sv_funcs.is_on_ground)(nudge_type::<&CBaseEntity>(player)) } != 0;
+    let mut vv = Vector3::ZERO;
+    let vel = get_velocity_vector(helper, player, &mut vv);
+    let speed_xy = (vel.x * vel.x + vel.y * vel.y).sqrt();
+
+    mob_sample(local_data, now, !on_ground, speed_xy);
+    let mut rng = thread_rng();
+
+    // ---- v4.1 连蹲嘲讽: gnut kills token 增长 -> 18% 概率原地连蹲 0.65s ----
+    {
+        let hpk = script_aggro_hints(now);
+        let my_idx = get_player_index(player);
+        for (hidx, hcnt) in hpk.kills.iter() {
+            if *hidx == my_idx {
+                if *hcnt > local_data.seen_kills
+                    && local_data.seen_kills > 0
+                    && rng.gen_bool(0.18)
+                {
+                    local_data.teabag_until = now + 0.65;
+                }
+                local_data.seen_kills = *hcnt;
+            }
+        }
+    }
+    if now < local_data.teabag_until {
+        let cycle = ((now * 9.0) as i32) % 2;
+        if cycle == 0 {
+            cmd.buttons |= Action::Duck as u32;
+        } else {
+            cmd.buttons &= !(Action::Duck as u32);
+        }
+        cmd.move_ = Vector3::ZERO;
+        cmd.world_view_angles.y =
+            wrap_yaw_delta(cmd.world_view_angles.y + (now * 16.0).sin() * 2.5);
+        return;
+    }
+
+    // ---- v4.1 滑索: 路线附近有滑索节点且方向一致 -> 贴上去按 Use 挂 ----
+    for z in zipline_nodes(now, helper).iter() {
+        let dz = distance3(origin, *z);
+        if dz < 180. && dz > 1. {
+            let dir = normalize_xy(Vector3::new(z.x - origin.x, z.y - origin.y, 0.));
+            let gdir = normalize_xy(Vector3::new(goal_pos.x - origin.x, goal_pos.y - origin.y, 0.));
+            if dir.x * gdir.x + dir.y * gdir.y > 0.2 {
+                cmd.move_ = Vector3::new(1., 0., 0.);
+                cmd.buttons |= Action::Use as u32 | Action::Forward as u32;
+                let a = look_at(origin, *z);
+                cmd.world_view_angles.x = a.x;
+                cmd.world_view_angles.y = a.y;
+                local_data.mob_zipline_ok = local_data.mob_zipline_ok.saturating_add(1);
+                break;
+            }
+        }
+    }
+
+    // v3.9.2: 卡在低障碍(车/箱子)上自动跨过: 地面几乎不动 + 前方膝盖高度被挡 -> 直接起跳
+    if on_ground
+        && speed_xy < 70.
+        && now >= local_data.stuck_hop_next
+        && !head_blocked(helper, player, origin)
+    {
+        let yaw2 = cmd.world_view_angles.y.to_radians();
+        let dir = Vector3::new(yaw2.cos(), yaw2.sin(), 0.);
+        let knee = origin + Vector3::new(0., 0., 18.);
+        let kend = Vector3::new(knee.x + dir.x * 64., knee.y + dir.y * 64., knee.z);
+        let (ff, _) = view_rate(helper, knee, kend, player, false);
+        if ff < 0.90 {
+            // v4.7: 连续两次跳不出来就别原地干蹦了 -> 冷却 2s, 交给角落脱困/重算路径
+            if now - local_data.stuck_hop_last < 1.5 {
+                local_data.stuck_hop_cnt = local_data.stuck_hop_cnt.saturating_add(1);
+            } else {
+                local_data.stuck_hop_cnt = 1;
+            }
+            local_data.stuck_hop_last = now;
+            if local_data.stuck_hop_cnt >= 3 {
+                local_data.stuck_hop_cnt = 0;
+                local_data.stuck_hop_next = now + 2.0;
+            } else {
+                cmd.buttons |= Action::Jump as u32;
+                cmd.move_.z = 1.0;
+                cmd.move_.x = 1.0;
+                cmd.move_.y = local_data.strafe_dir; // 带一点侧移, 别原地干蹦
+                local_data.stuck_hop_next = now + 0.6;
+                local_data.last_jump_time = now;
+                local_data.double_jumped = false;
+            }
+        }
+    }
+
+    if dist_to_goal < 300. {
+        return;
+    }
+
+    // 1) 抬头找 450~1150u 的高点钩爪锚点: 先查预烘焙锚点, 再回退仰角 trace 探测
+    if dist_to_goal > 650. && now >= local_data.ability_next && now >= local_data.grapple_release_at {
+        if let Some(name) = lookup_ent(player.m_inventory.offhandWeapons[1], helper.sv_funcs)
+            .and_then(|ent| get_weaponx_name(ent, helper.sv_funcs))
+        {
+            if name == "mp_ability_grapple" {
+                let mut hit_opt: Option<Vector3> = None;
+                // (a) 预烘焙锚点 (map_routes_<map>.json)
+                let hpk = script_aggro_hints(now);
+                let mut best_d = f32::MAX;
+                for (ax, ay, az) in hpk.anchors.iter() {
+                    let a = Vector3::new(*ax, *ay, *az);
+                    let d = distance3(origin, a);
+                    if d < 450. || d > 1150. || a.z < origin.z + 120. {
+                        continue;
+                    }
+                    if d < best_d {
+                        best_d = d;
+                        hit_opt = Some(a);
+                    }
+                }
+                // (b) 兜底: 目标方向 + 仰角 ~27° 的 trace
+                if hit_opt.is_none() {
+                    let dir = normalize_xy(Vector3::new(goal_pos.x - origin.x, goal_pos.y - origin.y, 0.));
+                    let probe_end = Vector3::new(
+                        origin.x + dir.x * 900.,
+                        origin.y + dir.y * 900.,
+                        origin.z + 460.,
+                    );
+                    let (frac, _) = view_rate(helper, origin, probe_end, player, false);
+                    if frac > 0.35 && frac < 0.96 {
+                        let hit = Vector3::new(
+                            origin.x + (probe_end.x - origin.x) * frac,
+                            origin.y + (probe_end.y - origin.y) * frac,
+                            origin.z + (probe_end.z - origin.z) * frac,
+                        );
+                        if hit.z > origin.z + 120. {
+                            hit_opt = Some(hit);
+                        }
+                    }
+                }
+                if let Some(hit) = hit_opt {
+                    let a = look_at(origin, hit);
+                    cmd.world_view_angles.x = a.x;
+                    cmd.world_view_angles.y = a.y;
+                    cmd.buttons |= Action::OffHand1 as u32;
+                    local_data.grapple_release_at = now + 0.42; // v3.9.1: 仿真最优 release 0.42s
+                    local_data.ability_next = now + 3.2;
+                    local_data.mob_grapple_ok = local_data.mob_grapple_ok.saturating_add(1);
+                    cmd.move_ = Vector3::new(1., 0., 0.);
+                    return;
+                }
+            }
+        }
+    }
+    if now < local_data.grapple_release_at {
+        cmd.move_ = Vector3::new(1., 0., 0.);
+        cmd.buttons |= Action::Forward as u32;
+        return;
+    }
+
+    // v47 台阶小障碍 (静态表 knee 位掩码): 前方膝高被挡 -> 朝畅通轴侧移 + 短跳, 别硬顶卡住
+    if mob.step_mask != 0 && on_ground && cmd.move_.x > 0.2 && now >= local_data.stuck_hop_next {
+        let mask = mob.step_mask as u32;
+        let yaw = cmd.world_view_angles.y.to_radians();
+        let fx = yaw.cos();
+        let fy = yaw.sin();
+        let fwd_blocked = (fx > 0.5 && mask & 1 != 0)
+            || (fy > 0.5 && mask & 2 != 0)
+            || (fx < -0.5 && mask & 4 != 0)
+            || (fy < -0.5 && mask & 8 != 0)
+            || (fx.abs() > 0.35 && fy.abs() > 0.35 && mask != 0);
+        if fwd_blocked {
+            let plus_y_free = mask & 2 == 0;
+            let minus_y_free = mask & 8 == 0;
+            let (wx, wy) = if plus_y_free && !minus_y_free {
+                (0., 1.)
+            } else if minus_y_free && !plus_y_free {
+                (0., -1.)
+            } else if mask & 1 == 0 {
+                (1., 0.)
+            } else {
+                (-1., 0.)
+            };
+            let local_x = wx * fx + wy * fy;
+            let local_y = wx * fy - wy * fx;
+            cmd.move_ = Vector3::new(local_x.max(0.2), if local_y >= 0. { 1. } else { -1. }, 0.);
+            cmd.buttons |= Action::Speed as u32;
+            if !mob.no_jump && !head_blocked(helper, player, origin) {
+                cmd.buttons |= Action::Jump as u32;
+                cmd.move_.z = 1.0;
+                local_data.stuck_hop_next = now + 0.5;
+                local_data.last_jump_time = now;
+                local_data.double_jumped = false;
+            }
+        }
+    }
+
+    // 2) SlideHop / AirStrafe(联动 yaw, 空中禁按 W)
+    // v4.7 速度方向对齐: 只有真的在朝目标方向跑才允许滑铲跳 (以前只要 |v| 够就跳 -> 来回蹦)
+    let gdir = normalize_xy(Vector3::new(goal_pos.x - origin.x, goal_pos.y - origin.y, 0.));
+    let vdir = if speed_xy > 40. {
+        Vector3::new(vel.x / speed_xy, vel.y / speed_xy, 0.)
+    } else {
+        gdir
+    };
+    let align = vdir.x * gdir.x + vdir.y * gdir.y;
+
+    if on_ground {
+        let head = head_blocked(helper, player, origin);
+        let in_lane = mob.lane_dir != 255;
+        if (speed_xy > 240. || in_lane) && cmd.move_.x > 0.5 && (align > 0.45 || in_lane) && !head {
+            // v4.7 滑铲跳(slide-hop): 短 Duck 滑 0.10~0.18s 起滑(滑铲初速+低摩擦) -> Jump 接滞空; 不再连蹦
+            if local_data.slide_until == 0. {
+                local_data.slide_until = now + rng.gen_range(0.10 .. 0.18);
+            }
+            if now < local_data.slide_until {
+                cmd.buttons |= Action::Duck as u32 | Action::Forward as u32;
+                cmd.move_.x = 1.0;
+                local_data.mob_slide_ok = local_data.mob_slide_ok.saturating_add(1);
+            } else {
+                local_data.slide_until = 0.;
+                cmd.buttons |= Action::Jump as u32 | Action::Forward as u32;
+                cmd.move_.z = 1.0;
+                cmd.move_.x = 1.0;
+                local_data.last_jump_time = now;
+                local_data.double_jumped = false;
+                local_data.mob_bhop_ok = local_data.mob_bhop_ok.saturating_add(1);
+            }
+            local_data.ground_ticks = local_data.ground_ticks.saturating_add(1);
+        } else if speed_xy > 260. && cmd.move_.x > 0.5 && head {
+            // 矮顶: 不跳, 蹲着滑过去 (低轮廓, 修"卡天花板")
+            cmd.buttons |= Action::Duck as u32 | Action::Forward as u32;
+            cmd.move_.x = 1.0;
+            local_data.ground_ticks = local_data.ground_ticks.saturating_add(1);
+        } else {
+            local_data.ground_ticks = 0;
+            local_data.slide_until = 0.;
+            cmd.buttons |= Action::Forward as u32;
+            cmd.move_.x = 1.0;
+        }
+    } else {
+        local_data.ground_ticks = 0;
+        local_data.slide_until = 0.;
+
+        // v3.9.2 二段跳: 起跳后 0.22~1.2s 内还没落地且没二段跳 -> 补一次跳, 延长滞空 (跨车/过沟)
+        if !local_data.double_jumped
+            && speed_xy > 180. // v3.9.4: 慢速/原地不二段跳 (防原地蹦跶)
+            && local_data.last_jump_time > 0.
+            && now - local_data.last_jump_time >= 0.22
+            && now - local_data.last_jump_time <= 1.2
+        {
+            cmd.buttons |= Action::Jump as u32;
+            cmd.move_.z = 1.0;
+            local_data.double_jumped = true;
+        }
+
+        let desired_yaw = (goal_pos.y - origin.y).atan2(goal_pos.x - origin.x).to_degrees();
+        let dyaw = wrap_yaw_delta(desired_yaw - cmd.world_view_angles.y);
+        let side = if dyaw >= 0. { -1. } else { 1. };
+        // v3.9.1: 只有"自己掌镜"(allow_yaw) 才掰 yaw; 寻路分支里视角归 path_to_target, 抢镜=疯狂抖动
+        // v3.9.1 仿真: 空中转视角 40°/s 最优(≈0.7°/tick), 170°/s 会把速度掉光且肉眼像抽搐
+        // v4.3 空中转向 (air strafe turn): 仿真 40°/s 最保速(103%) / 60°/s 转 41°·跳 仍 97% → 放到 1.0°/tick 且允许 <60°
+        if allow_yaw && dyaw.abs() < 60. {
+            cmd.world_view_angles.y =
+                wrap_yaw_delta(cmd.world_view_angles.y + dyaw.clamp(-1.0, 1.0));
+        }
+        // v4.7 空中 wishdir: 直行时保留前向分量(air control 30u/s 上限) 维持速度; 要拐弯才纯侧移
+        if allow_yaw && dyaw.abs() < 12. {
+            cmd.move_.x = 0.65;
+            cmd.move_.y = side * 0.35;
+            cmd.buttons |= Action::Forward as u32;
+        } else {
+            cmd.move_.x = 0.;
+            cmd.move_.y = side;
+            cmd.buttons &= !(Action::Forward as u32);
+        }
+    }
+
+    // v47 禁跳格 (天花板 <110u): 一律不许起跳/二段跳, 高速时改滑铲低轮廓通过 (杜绝卡天花板)
+    if mob.no_jump {
+        cmd.buttons &= !(Action::Jump as u32);
+        cmd.move_.z = 0.;
+        if on_ground && speed_xy > 180. && cmd.move_.x > 0.5 && !head_blocked(helper, player, origin) {
+            cmd.buttons |= Action::Duck as u32 | Action::Forward as u32;
+        }
+    }
+}
+
+/// v4.18b (参考包 v4.7 SafeDisembarkGrab): 下机捡电池跑腿
+/// 泰坦侧判定安全窗口(敌泰坦 >820u、450u 内无敌方铁驭、血 25~78%)按 Use 下机后由本函数接管:
+/// 没电池 → 跑到最近掉落电池(踩点/按 Use 拾取); 拿到电池 → 跑回自己泰坦并就近按 Use 上机。
+fn battery_run_pilot(
+    player: &mut CPlayer,
+    helper: &CUserCmdHelper,
+    local_data: &mut BotData,
+    origin: Vector3,
+) -> Option<CUserCmd> {
+    let mut cmd = CUserCmd::new_basic_move(Vector3::ZERO, 0, helper);
+    local_data.counter = local_data.counter.wrapping_add(1);
+    let carried = get_net_var(player, c"batteryCount", 191, helper.sv_funcs).unwrap_or(0) > 0;
+
+    if !carried {
+        let bat = find_closest_battery(origin, helper, local_data)?;
+        let d = distance(origin, bat);
+        if d > 1400. {
+            return None; // 太远 → 放弃回机
+        }
+        if d > 55. {
+            _ = path_to_target(&mut cmd, local_data, player, origin, bat, true, helper);
+            cmd.buttons |= Action::Forward as u32 | Action::Speed as u32;
+        } else if local_data.counter % 12 == 0 {
+            cmd.buttons |= Action::Use as u32; // 踩上去 + 按 Use 兜底 (两种拾取语义都覆盖)
+        }
+        Some(cmd)
+    } else {
+        let mut tv = Vector3::ZERO;
+        let pet_pos = unsafe {
+            (helper.sv_funcs.get_pet_titan)(player)
+                .as_ref()
+                .map(|t| *t.get_origin(&mut tv))
+        }?;
+        let d = distance(origin, pet_pos);
+        if d > 150. {
+            _ = path_to_target(&mut cmd, local_data, player, origin, pet_pos, true, helper);
+            cmd.buttons |= Action::Forward as u32 | Action::Speed as u32;
+        } else if local_data.counter % 10 == 0 {
+            cmd.buttons |= Action::Use as u32; // 上机
+        }
+        Some(cmd)
+    }
+}
+
+// ================= v4.6: 受击急转 / 榴弹弹道 / 铁驭反泰坦 =================
+
+// ================= v5.1.1: 听枪声辨位 (PVP 铁驭, 拟人化) =================
+
+/// 听得到枪声的最大距离 (u)
+const SOUND_HEAR_RANGE: f32 = 1500.;
+/// 敌方开火时间 (CBaseCombatCharacter.m_lastFiredTime, 0x1220) 距今多久以内算「刚听到这一枪」
+const SOUND_SHOT_WINDOW: f32 = 0.25;
+/// 会不会回头瞥一眼的概率: 近处 / 远处 (v5.1.1: 不再 100% 回头, 100% 就是「锁」)
+const SOUND_CHANCE_NEAR: f32 = 0.70;
+const SOUND_CHANCE_FAR: f32 = 0.30;
+/// 反应延迟区间 (s): 受击急转 0.16~0.28s → 听声至少慢一倍
+const SOUND_DELAY_MIN: f32 = 0.50;
+const SOUND_DELAY_MAX: f32 = 1.15;
+/// 转头用时 (s) —— 缓入缓出曲线, 等效角速度 ~90~200°/s (受击急转 260~380°/s)
+const SOUND_TURN_MIN: f32 = 0.30;
+const SOUND_TURN_MAX: f32 = 0.70;
+/// 瞥完停留 (s)
+const SOUND_HOLD_MIN: f32 = 0.20;
+const SOUND_HOLD_MAX: f32 = 0.55;
+/// 目标角误差 (±度): 听声辨位是「大概那边」, 不是自瞄
+const SOUND_YAW_ERR: f32 = 14.;
+const SOUND_PITCH_ERR: f32 = 5.;
+/// 只看个大概: 只转差角的 55%~95%, 不点对点锁死
+const SOUND_LOOK_FRAC_MIN: f32 = 0.55;
+const SOUND_LOOK_FRAC_MAX: f32 = 0.95;
+/// 一次「听声回头」做完后的冷却 (s): 冷却内不复锁 (v5.1.1 修: 连发枪声会把镜头反复拉回 → 像锁 + 抽帧)
+const SOUND_COOLDOWN_MIN: f32 = 1.2;
+const SOUND_COOLDOWN_MAX: f32 = 2.6;
+
+/// v5.1.1 听枪声辨位: 扫敌方玩家「最近开火」(m_lastFiredTime), 没打中我也算。
+/// 拟人化: 概率响应 + 0.50~1.15s 反应 + 误差角 + 只看个大概 + 缓入缓出转头 + 冷却期不复锁。
+pub(super) fn update_sound_react(
+    local_data: &mut BotData,
+    helper: &CUserCmdHelper,
+    now: f32,
+    origin: Vector3,
+    team: i32,
+    cur_angles: Vector3,
+) {
+    // 受击急转窗口内不抢 (打中永远更快)
+    if now < local_data.react_until && now - local_data.react_start >= local_data.react_delay {
+        return;
+    }
+    // v5.1.1: 这一眼还在看 / 刚看完在冷却 → 不重新起反应
+    // (v5.1 的坑: 连发枪声每次重置 sound_start+delay → 视角走走停停 = 镜头抽帧 + 一直锁着 shooter)
+    if now < local_data.sound_until || now < local_data.sound_cool_until {
+        return;
+    }
+
+    let mut best: Option<(f32, usize, Vector3, f32, f32)> = None;
+    for e in enemy_player_iterator(team, helper) {
+        let fired = e.base.m_lastFiredTime;
+        if fired <= 0. || fired <= local_data.heard_fire + 0.05 {
+            continue; // 老枪声 / 同一次开火已经听过
+        }
+        let ago = now - fired;
+        if !(0. ..=SOUND_SHOT_WINDOW).contains(&ago) {
+            continue;
+        }
+        let mut ev = Vector3::ZERO;
+        let ep = unsafe { *e.get_origin(&mut ev) };
+        let d = distance(origin, ep);
+        if d > SOUND_HEAR_RANGE {
+            continue;
+        }
+        let score = (SOUND_HEAR_RANGE - d) + (SOUND_SHOT_WINDOW - ago) * 1500.;
+        let idx = get_player_index(e);
+        if best.map(|(bs, _, _, _, _)| score > bs).unwrap_or(true) {
+            best = Some((score, idx, ep, fired, d));
+        }
+    }
+
+    let Some((_, idx, pos, fired, d)) = best else {
+        return;
+    };
+    local_data.heard_fire = fired;
+
+    let mut rng = thread_rng();
+    // 近处更容易「听见」; 远处可能压根没在意
+    let near = 1.0 - (d / SOUND_HEAR_RANGE).clamp(0., 1.);
+    let chance = SOUND_CHANCE_FAR + (SOUND_CHANCE_NEAR - SOUND_CHANCE_FAR) * near;
+    if !rng.gen_bool(chance as f64) {
+        local_data.sound_cool_until = now + rng.gen_range(0.25..0.70); // 这次没理, 别马上又掷一次
+        return;
+    }
+
+    // 目标角 = 当前视角 + 朝声源的差角 × 只看个大概的比例 + 误差
+    let want = look_at(origin, pos);
+    let frac: f32 = rng.gen_range(SOUND_LOOK_FRAC_MIN..SOUND_LOOK_FRAC_MAX);
+    let yaw_err: f32 = rng.gen_range(-SOUND_YAW_ERR..SOUND_YAW_ERR);
+    let pitch_err: f32 = rng.gen_range(-SOUND_PITCH_ERR..SOUND_PITCH_ERR);
+    let span_yaw = wrap_yaw_delta(want.y - cur_angles.y) * frac + yaw_err;
+    let span_pitch = ((want.x - cur_angles.x) * frac + pitch_err).clamp(-45., 45.);
+
+    local_data.sound_idx = idx;
+    local_data.sound_pos = pos;
+    local_data.sound_yaw0 = cur_angles.y;
+    local_data.sound_pitch0 = cur_angles.x;
+    local_data.sound_span_yaw = span_yaw;
+    local_data.sound_span_pitch = span_pitch;
+    local_data.sound_dur = rng.gen_range(SOUND_TURN_MIN..SOUND_TURN_MAX);
+    local_data.sound_delay = rng.gen_range(SOUND_DELAY_MIN..SOUND_DELAY_MAX);
+    local_data.sound_start = now;
+    local_data.sound_until = now
+        + local_data.sound_delay
+        + local_data.sound_dur
+        + rng.gen_range(SOUND_HOLD_MIN..SOUND_HOLD_MAX);
+    local_data.sound_cool_until =
+        local_data.sound_until + rng.gen_range(SOUND_COOLDOWN_MIN..SOUND_COOLDOWN_MAX);
+
+    // 限频观测 (≤1 条/2s): 判活「听声是否真触发」
+    {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static LAST_MS: AtomicI32 = AtomicI32::new(-100000);
+        let ms = (now * 1000.) as i32;
+        if ms - LAST_MS.load(Ordering::Relaxed) > 2000 {
+            LAST_MS.store(ms, Ordering::Relaxed);
+            log::info!(
+                "TF2BOT sound react: heard shot idx={} delay={:.2}s turn={:.2}s dyaw={:.0} d={:.0}",
+                idx,
+                local_data.sound_delay,
+                local_data.sound_dur,
+                span_yaw,
+                d
+            );
+        }
+    }
+}
+
+/// v4.6 受击急转: 0.16~0.28s 拟人反应延迟后强制反打 (精确归因 dmg:victim:attacker + 掉血兜底)
+pub(super) fn update_damage_react(
+    local_data: &mut BotData,
+    helper: &CUserCmdHelper,
+    my_index: usize,
+    hp: i32,
+    now: f32,
+    origin: Vector3,
+    player: &mut CPlayer,
+) -> Option<usize> {
+    let hints = script_aggro_hints(now);
+    let mut att: Option<usize> = None;
+    for (hk, hidx, hval) in hints.tokens.iter() {
+        if *hk == 5 && *hidx == my_index && *hval >= 0 {
+            att = Some(*hval as usize);
+        }
+    }
+    if att.is_none() && hp < local_data.dmg_hp_prev - 3 {
+        // 兜底: 没有归因通道时, 找"背后/侧后"最近的敌人
+        let mut vv = Vector3::ZERO;
+        let vang = unsafe { *(helper.sv_funcs.view_angles)(player, &mut vv) };
+        let mut best: Option<(f32, usize)> = None;
+        for e in enemy_player_iterator(player.m_iTeamNum, helper) {
+            let mut ev = Vector3::ZERO;
+            let ep = unsafe { *e.get_origin(&mut ev) };
+            let d = distance(origin, ep);
+            if d > 1200. {
+                continue;
+            }
+            let dir = (ep.y - origin.y).atan2(ep.x - origin.x).to_degrees();
+            let off = wrap_yaw_delta(dir - vang.y).abs();
+            if off < 100. {
+                continue;
+            }
+            let sc = 1200. - d + off * 2.;
+            if best.map(|(bs, _)| sc > bs).unwrap_or(true) {
+                best = Some((sc, get_player_index(e)));
+            }
+        }
+        att = best.map(|(_, i)| i);
+    }
+    local_data.dmg_hp_prev = hp;
+    if let Some(a) = att {
+        if local_data.react_until <= now || local_data.react_idx != a {
+            let jitter: f32 = thread_rng().gen_range(0. .. 0.12);
+            local_data.react_idx = a;
+            local_data.react_start = now;
+            local_data.react_delay = 0.16 + jitter;
+            local_data.react_until = now + 2.8;
+        }
+    }
+    if now < local_data.react_until && now - local_data.react_start >= local_data.react_delay {
+        Some(local_data.react_idx)
+    } else {
+        None
+    }
+}
+
+/// v4.6 泰坦用: 2s 内打我的人数 + 最近一个攻击者下标 (读 dmg: 提示)
+pub(super) fn dmg_attackers_of(my_index: usize, now: f32) -> (u32, Option<usize>) {
+    let hints = script_aggro_hints(now);
+    let mut seen: Vec<usize> = Vec::new();
+    let mut last: Option<usize> = None;
+    for (hk, hidx, hval) in hints.tokens.iter() {
+        if *hk == 5 && *hidx == my_index && *hval >= 0 {
+            let a = *hval as usize;
+            if !seen.contains(&a) {
+                seen.push(a);
+            }
+            last = Some(a);
+        }
+    }
+    (seen.len() as u32, last)
+}
+
+/// v5.3 (参考包 titan_threat_aggro v5.1): 2s 内打过我的攻击者下标表 (威胁仇恨按人计分用)
+pub(super) fn dmg_attacker_list(my_index: usize, now: f32) -> Vec<usize> {
+    let hints = script_aggro_hints(now);
+    let mut seen: Vec<usize> = Vec::new();
+    for (hk, hidx, hval) in hints.tokens.iter() {
+        if *hk == 5 && *hidx == my_index && *hval >= 0 {
+            let a = *hval as usize;
+            if !seen.contains(&a) {
+                seen.push(a);
+            }
+        }
+    }
+    seen
+}
+
+/// v4.6 泰坦用: 正在骑乘本队泰坦的铁驭下标 (读 rd: 提示)
+pub(super) fn rodeo_riders_of(team: i32, now: f32) -> Vec<usize> {
+    let hints = script_aggro_hints(now);
+    let mut out = Vec::new();
+    for (hk, hidx, hval) in hints.tokens.iter() {
+        if *hk == 7 && *hval == team {
+            out.push(*hidx);
+        }
+    }
+    out
+}
+
+/// v4.6 榴弹弹道解算: 返回 (yaw_deg, pitch_deg, cook_s)。None = 不该丢(太近/太远/有墙)
+pub(super) fn solve_grenade_ballistics(
+    origin: Vector3,
+    target: Vector3,
+    tvel: Vector3,
+    clearance: f32,
+    is_frag: bool,
+) -> Option<(f32, f32, f32)> {
+    const G: f32 = 750.;
+    const V0: f32 = 1150.;
+    const FUSE: f32 = 3.5;
+    if clearance < 140. {
+        return None; // 面前 140u 内有墙/门框 -> 绝不丢, 防自爆
+    }
+    let raw = distance3(origin, target);
+    if raw < 260. || raw > 1650. {
+        return None;
+    }
+    let t_est = (raw / V0).clamp(0.25, 1.85);
+    let px = target.x + tvel.x * t_est * 0.80;
+    let py = target.y + tvel.y * t_est * 0.80;
+    let pz = target.z + tvel.z * t_est * 0.35;
+    let dx = px - origin.x;
+    let dy = py - origin.y;
+    let dz = pz - origin.z;
+    let horiz = (dx * dx + dy * dy).sqrt().max(1.);
+    let v2 = V0 * V0;
+    let v4 = v2 * v2;
+    let disc = v4 - G * (G * horiz * horiz + 2.0 * dz * v2);
+    if disc < 0. {
+        return None; // 超出射程 -> 取消投掷而不是乱丢脚下
+    }
+    let tan_theta = (v2 - disc.sqrt()) / (G * horiz);
+    let theta = tan_theta.atan();
+    let cos_t = theta.cos().max(0.15);
+    let flight_t = horiz / (V0 * cos_t);
+    let pitch = -theta.to_degrees().clamp(-48., 58.);
+    let yaw = dy.atan2(dx).to_degrees();
+    let cook = if is_frag {
+        let jitter: f32 = thread_rng().gen_range(-0.14 .. 0.14);
+        (FUSE - flight_t - 0.16 + jitter).clamp(0.20, 2.35)
+    } else {
+        0.
+    };
+    Some((yaw, pitch, cook))
+}
+
+pub(super) struct AntiTitanOut {
+    pub state: u8,
+    pub fwd: f32,
+    pub side: f32,
+    pub allow_fire: bool,
+    pub want_mob: bool,
+}
+
+/// v4.6 / v5.2 铁驭反泰坦状态机
+/// 状态: 0 安全→补一枪 / 1 被瞄准→走位(建筑掩体|泰坦死角) / 2 屋顶垂射 / 3 偷电池 / 4 紧急撤离 / 5 队友泰坦顶前面→放心输出
+/// v5.2 坐标约定(修正): fwd > 0 = 沿「离泰坦」方向后退, fwd < 0 = 朝泰坦; side = 垂直侧移 (side_sign 定向)
+pub(super) fn eval_pilot_anti_titan(
+    origin: Vector3,
+    titan: Vector3,
+    titan_fwd: Vector3,
+    hp_ratio: f32,
+    titan_busy: bool,
+    high_ground: bool,
+    side_sign: f32,
+    now: f32,
+    last_poke: &mut f32,
+    ally_tanking: bool,
+    titan_has_los: bool,
+) -> AntiTitanOut {
+    let dx = origin.x - titan.x;
+    let dy = origin.y - titan.y;
+    let hdist = (dx * dx + dy * dy).sqrt().max(1.);
+    let dist = distance3(origin, titan);
+    let flen = (titan_fwd.x * titan_fwd.x + titan_fwd.y * titan_fwd.y).sqrt().max(1.);
+    let cos_front = (dx / hdist) * (titan_fwd.x / flen) + (dy / hdist) * (titan_fwd.y / flen);
+    let in_front = cos_front > 0.78;
+    let in_blind = cos_front < -0.25;
+
+    // 0) v5.2: 队友泰坦顶在前面 → 放心输出 (不必躲, 站住持续开火)
+    if ally_tanking {
+        let fwd = if dist < 420. {
+            0.45
+        } else if dist > 1000. {
+            -0.25
+        } else {
+            0.0
+        };
+        return AntiTitanOut {
+            state: 5,
+            fwd,
+            side: side_sign * 0.85,
+            allow_fire: true,
+            want_mob: false,
+        };
+    }
+    // 1) 紧急撤离: 残血 / 正面贴脸
+    if hp_ratio < 0.45 || (in_front && dist < 420.) {
+        return AntiTitanOut {
+            state: 4,
+            fwd: 0.85,
+            side: side_sign * 0.80,
+            allow_fire: false,
+            want_mob: true,
+        };
+    }
+    // 2) 偷电池: 死角里 + 血够
+    if (in_blind || titan_busy) && dist < 520. && hp_ratio >= 0.60 {
+        return AntiTitanOut {
+            state: 3,
+            fwd: -1.0,
+            side: side_sign * 0.25,
+            allow_fire: false,
+            want_mob: true,
+        };
+    }
+    // 3) 高台垂射 (它在下面打不到)
+    if (origin.z - titan.z) >= 180. && high_ground {
+        let ready = (now - *last_poke) >= 2.0;
+        if ready {
+            *last_poke = now;
+        }
+        return AntiTitanOut {
+            state: 2,
+            fwd: if ready { -0.15 } else { 0.55 },
+            side: side_sign * 0.65,
+            allow_fire: ready,
+            want_mob: false,
+        };
+    }
+    // 4) v5.2: 被泰坦瞄着(锥内 + 它看得见我) → 先走位: 去建筑掩体 或 钻泰坦死角, 不开火
+    if in_front && titan_has_los {
+        return AntiTitanOut {
+            state: 1,
+            fwd: 0.35,
+            side: side_sign * 0.60,
+            allow_fire: false,
+            want_mob: dist < 900.,
+        };
+    }
+    // 5) v5.2: 已安全 (它没瞄我 / 掩体断了它视线) → 反泰坦武器补一枪 (单发, 1.6s)
+    let can_poke = (now - *last_poke) >= 1.6;
+    if can_poke {
+        *last_poke = now;
+    }
+    AntiTitanOut {
+        state: 0,
+        fwd: if in_blind { -0.25 } else { 0.20 },
+        side: side_sign * 0.90,
+        allow_fire: can_poke,
+        want_mob: false,
+    }
+}
+
+// ================= v47: 高精度静态机动表 (禁跳格 / 膝高障碍 / 滑铲跳直线段) =================
+
+#[derive(Default)]
+struct MobTables {
+    map: String,
+    nojump: std::collections::HashSet<(i32, i32, i32)>,
+    steps: std::collections::HashMap<(i32, i32, i32), u8>,
+    lanes: std::collections::HashMap<(i32, i32, i32), u8>,
+}
+
+struct MobProbe {
+    no_jump: bool,
+    step_mask: u8,
+    lane_dir: u8,
+}
+
+/// v47: 按地图名懒加载 tf2bot_mobility/<map>.txt (60u 量化格), 再按当前坐标查三张表
+fn mob_probe(mapname: &str, origin: Vector3) -> MobProbe {
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+    static TABLES: OnceLock<Mutex<MobTables>> = OnceLock::new();
+    let m = TABLES.get_or_init(|| Mutex::new(MobTables::default()));
+    let mut g = m.lock();
+    if g.map != mapname && !mapname.is_empty() {
+        g.map = mapname.to_string();
+        g.nojump.clear();
+        g.steps.clear();
+        g.lanes.clear();
+        // v5.3.1 (开源清理): 不再写死个人路径 —— 前两条走游戏目录相对路径,
+        // 额外搜索目录用环境变量 TF2BOT_MOBILITY_DIR 指定 (放 data/mobility 烘焙表即可)
+        let mut bases: Vec<String> = vec![
+            "R2Northstar/tf2bot_mobility".to_string(),
+            "Titanfall2/R2Northstar/tf2bot_mobility".to_string(),
+        ];
+        if let Ok(d) = std::env::var("TF2BOT_MOBILITY_DIR") {
+            bases.push(d);
+        }
+        for b in &bases {
+            let p = format!("{}/{}.txt", b, mapname);
+            if let Ok(txt) = std::fs::read_to_string(&p) {
+                for line in txt.lines() {
+                    let mut it = line.split_whitespace();
+                    let kind = it.next().unwrap_or("");
+                    let ax: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(-999999);
+                    let ay: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(-999999);
+                    let az: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(-999999);
+                    let ex: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    match kind {
+                        "J" => {
+                            g.nojump.insert((ax, ay, az));
+                        }
+                        "S" => {
+                            g.steps.insert((ax, ay, az), ex as u8);
+                        }
+                        "H" => {
+                            g.lanes.insert((ax, ay, az), ex as u8);
+                        }
+                        _ => {}
+                    }
+                }
+                break;
+            }
+        }
+    }
+    let cell = (
+        (origin.x / 60.0).floor() as i32,
+        (origin.y / 60.0).floor() as i32,
+        (origin.z / 60.0).floor() as i32,
+    );
+    MobProbe {
+        no_jump: g.nojump.contains(&cell),
+        step_mask: g.steps.get(&cell).copied().unwrap_or(0),
+        lane_dir: g.lanes.get(&cell).copied().unwrap_or(255),
+    }
+}

@@ -1,0 +1,80 @@
+// v4.7 真人玩家 / MVP 轻量战斗数据探针
+// 通过 ConVar `tf2bot_mvp_probe` 控制（默认 0 关闭，零额外开销）
+// 开启方式: 启动参数加 +tf2bot_mvp_probe 1，或控制台输入 tf2bot_mvp_probe 1
+// 只记录真人玩家 (!player.IsBot()) 的关键机动/泰坦/击杀数据，输出紧凑单行日志供 analyze_mvp_logs.py 汇总。
+
+global function TF2BOT_MvpProbe_Init
+
+const float TF2BOT_PROBE_INTERVAL = 0.20 // 5Hz 轻量采样，对帧率无明显影响
+
+void function TF2BOT_MvpProbe_Init()
+{
+	AddCallback_OnPlayerKilled( TF2BOT_MvpProbe_OnKill )
+	thread TF2BOT_MvpProbe_Loop()
+}
+
+bool function TF2BOT_MvpProbe_Enabled()
+{
+	return GetConVarInt( "tf2bot_mvp_probe" ) == 1
+}
+
+void function TF2BOT_MvpProbe_Loop()
+{
+	while ( true )
+	{
+		Wait( TF2BOT_PROBE_INTERVAL )
+		if ( !TF2BOT_MvpProbe_Enabled() )
+			continue
+
+		float t = Time()
+		foreach ( entity p in GetPlayerArray() )
+		{
+			if ( !IsValid( p ) || p.IsBot() || !IsAlive( p ) )
+				continue
+
+			vector pos = p.GetOrigin()
+			vector vel = p.GetVelocity()
+			vector ang = p.EyeAngles()
+			float hspd = sqrt( vel.x * vel.x + vel.y * vel.y )
+			int isTitan = p.IsTitan() ? 1 : 0
+			int onGround = p.IsOnGround() ? 1 : 0
+			int hp = p.GetHealth()
+			int maxHp = p.GetMaxHealth()
+			float hpPct = ( maxHp > 0 ) ? ( hp * 100.0 / maxHp ) : 0.0
+
+			string wep = ""
+			entity active = p.GetActiveWeapon()
+			if ( IsValid( active ) )
+				wep = active.GetWeaponClassName()
+
+			// 紧凑单行 CSV 格式: MVP_SAMPLE t,name,titan,onGround,hpPct,hspd,vz,pitch,yaw,px,py,pz,wep
+			print( format(
+				"MVP_SAMPLE %.2f,%s,%d,%d,%.1f,%.1f,%.1f,%.1f,%.1f,%.0f,%.0f,%.0f,%s",
+				t, p.GetPlayerName(), isTitan, onGround, hpPct,
+				hspd, vel.z, ang.x, ang.y,
+				pos.x, pos.y, pos.z, wep
+			) )
+		}
+	}
+}
+
+void function TF2BOT_MvpProbe_OnKill( entity victim, entity attacker, var damageInfo )
+{
+	if ( !TF2BOT_MvpProbe_Enabled() )
+		return
+	if ( !IsValid( attacker ) || !attacker.IsPlayer() || attacker.IsBot() )
+		return
+
+	float t = Time()
+	vector ap = attacker.GetOrigin()
+	vector vp = IsValid( victim ) ? victim.GetOrigin() : ap
+	float dist = Distance( ap, vp )
+	int aTitan = attacker.IsTitan() ? 1 : 0
+	int vTitan = ( IsValid( victim ) && victim.IsTitan() ) ? 1 : 0
+	float hpPct = ( attacker.GetMaxHealth() > 0 ) ? ( attacker.GetHealth() * 100.0 / attacker.GetMaxHealth() ) : 0.0
+
+	print( format(
+		"MVP_KILL %.2f,%s,%d,%d,%.1f,%.1f",
+		t, attacker.GetPlayerName(), aTitan, vTitan, dist, hpPct
+	) )
+}

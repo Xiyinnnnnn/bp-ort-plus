@@ -1,0 +1,25 @@
+# build
+/target
+/result
+/result-*
+/output
+justfile
+bacon.toml
+# wiki
+book
+# 本地日志 / 探针输出
+*.log
+nslog*.txt
+nslog-*.txt
+MVP_SAMPLE*
+# 备份 / 临时
+*.bak
+*.bak-*
+*.orig
+*.tmp
+*~
+.DS_Store
+__pycache__/
+*.pyc
+# 本地配置 / 分析产物
+settings.json
