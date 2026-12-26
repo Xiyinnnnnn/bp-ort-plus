@@ -1,0 +1,81 @@
+{
+  "physics": {
+    "gravity": 750.0,
+    "air_accel": 100.0,
+    "pull_accel": 980.0,
+    "tangent_strafe": 360.0,
+    "max_slingshot_spd": 890.0,
+    "jump_z": 260.0,
+    "dt": 0.016666666666666666
+  },
+  "grapple_routes": [
+    {
+      "anchor": [
+        850.0,
+        260.0,
+        380.0
+      ],
+      "start": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "release_time_s": 0.45,
+      "peak_speed_u_s": 905.6,
+      "dist_2_2s_u": 1860.9,
+      "air_ratio": 0.77,
+      "id": "slingshot_0"
+    },
+    {
+      "anchor": [
+        -920.0,
+        340.0,
+        420.0
+      ],
+      "start": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "release_time_s": 0.45,
+      "peak_speed_u_s": 905.8,
+      "dist_2_2s_u": 1861.3,
+      "air_ratio": 0.77,
+      "id": "slingshot_1"
+    },
+    {
+      "anchor": [
+        1100.0,
+        -480.0,
+        310.0
+      ],
+      "start": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "release_time_s": 0.43,
+      "peak_speed_u_s": 909.2,
+      "dist_2_2s_u": 1872.6,
+      "air_ratio": 0.78,
+      "id": "slingshot_2"
+    },
+    {
+      "anchor": [
+        420.0,
+        960.0,
+        460.0
+      ],
+      "start": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "release_time_s": 0.45,
+      "peak_speed_u_s": 904.2,
+      "dist_2_2s_u": 1858.0,
+      "air_ratio": 0.77,
+      "id": "slingshot_3"
+    }
+  ]
+}
