@@ -98,8 +98,9 @@ cargo build -p bp_ort --release
 
 | 项目 | 用途 |
 |---|---|
-| [catornot/bp-ort](https://github.com/catornot/bp-ort) | 上游 Rust Northstar Bot 框架（Apache-2.0） |
-| [ze1245019-cyber/Titanfall2-OfflineBot](https://github.com/ze1245019-cyber/Titanfall2-OfflineBot) | 离线 Bot 补丁基础 |
+| [catornot/bp-ort](https://github.com/catornot/bp-ort)（bp 原版） | 上游 Rust Northstar Bot 框架（Apache-2.0） |
+| [ze1245019-cyber/Titanfall2-OfflineBot](https://github.com/ze1245019-cyber/Titanfall2-OfflineBot)（bp 离线版） | 离线 Bot 补丁基础 |
+| [R2Northstar/Northstar](https://github.com/R2Northstar/Northstar)（北极星） | Mod 加载器与私服框架 |
 | [R2Northstar/NorthstarNavs](https://github.com/R2Northstar/NorthstarNavs) | 社区 navmesh |
 | [pg9182/tf2vpk](https://github.com/pg9182/tf2vpk) | VPK 解包与 LZHAM 解码 |
 | [snake-biscuits/bsp_tool](https://github.com/snake-biscuits/bsp_tool) | `.bsp` 静态解析 |
