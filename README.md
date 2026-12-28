@@ -52,8 +52,34 @@ Titanfall 2 / Northstar 拟人化 Bot 增强分支，底为 [catornot/bp-ort](ht
 | 泰坦推进 | 六团队角色；`move_goal` 与 `shoot_target` 解耦 | `titan_v52.rs` |
 | 其他 | 主动推战线、反发呆看门狗、防卡墙角面壁 | `titan_combat.rs`、`engage_watchdog`、`titan_anti_facewall` |
 | 公屏 | 终局 `gg`；击杀后限频 `ez` / `?` / `6` / `wtf`；连蹲嘲讽 | `offline_delayed_bots.gnut`（`TF2BOT_MaybeSay`） |
+| 公屏 v5.4 | 击杀后社区嘲讽：蹲起 / 低头看包 / 摇头 / 点头 / 转圈（3 人格 5 风格） | `taunt_v54.rs`；gnut kills token 扩为 `kills:idx:n:isTitan:x:y:z` |
+| 铁驭规避 v5.5 | 雷烟规避（电烟 / 电弧 / 火焰星 / 手雷 / 狗 / 重力星分级半径 + 逃跑向量 + Dodge） | `hazard_v55.rs`、`v55_v56_apply.rs` |
+| 铁驭机动 v5.5 | 抓钩骑泰坦、蹭墙跳（wall parkour） | `grapple_rodeo_v55.rs`、`wall_parkour_v55.rs` |
+| 泰坦枪线 v5.6 | 北极星找枪线（换位到可视线再蓄力） | `northstar_repo_v56.rs` |
+| 泰坦 v5.7 | 骗盾 / 骗技能、Doomed 核爆贴脸、敌核爆反方向逃生；帮队友拍背 + 蹲下配合插电池 | `titan_bait_nuke_v57.rs`、`titan_teamplay_v57.rs` |
+| 泰坦 v5.7.1 | 矮门蹲射（脚下 +120 / +82 双射线判矮门）+ 安全起身 | `titan_crouch_peek_v571.rs` |
+| 泰坦 v5.7.2 | 自有电子烟：gnut `sm:` 带 team → 阵营校验；自己放烟 + 正被骑乘 → 原地稳蹲、不被骑乘/无集火则恢复机动 | `titan_own_smoke_guard_v572.rs` |
+| 铁驭 v5.7 | 反泰坦露头-开炮-缩回节奏 + 火焰星糊驾驶舱；捏雷空爆（3.5s 引信 - 飞行 - 0.18s）；滑铲跳保速 / 空中变向 / 战术技能真时机 | `pilot_anti_titan_v57.rs`、`pilot_frag_cook_v57.rs`、`pilot_move_tact_v57.rs` |
+| 泰坦 v5.7.3 | 泰坦侧也吃雷烟规避（`collect_enemy_hazards` 铁驭/泰坦共用；停火/停技能/放蹲 + 逃跑向量 + Dodge 门控） | `v57_apply.rs`（1a 段） |
+| 泰坦拟人 v5.3.5 | 卡视野拉扯 / 北极星满蓄力 / 被偷电池下机捡回；墙角脱困（v5.3.2） | `titan_v53.rs`、`titan_combat.rs` |
 
 Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，仅超射程时让位。
+
+## 更新日志
+
+| 版本 | 主要内容 |
+|---|---|
+| v5.7.3 | 泰坦侧接 v5.5 雷烟规避：`hazard` 构造抽成 `collect_enemy_hazards`（铁驭 / 泰坦共用），`v57_apply` 更名段 1a 触发停火+放蹲+逃跑+Dodge；蹲射打断加 `!hazards.is_empty()` |
+| v5.7.2 | 泰坦自有电子烟阵营校验 + 留烟反骑乘（`is_enemy_electric_smoke`）；铁驭侧 hazard 不再硬编码 `is_enemy:true` |
+| v5.7.1 | 泰坦矮门蹲射 + 安全起身（浪人 / 突脸烈焰 / 贴脸 <360u 禁用） |
+| v5.7 | 泰坦读盾/骗技能 + 团队配合 + 铁驭反泰坦节奏 / 捏雷 / 滑铲跳与战术技能；任一 v5.7 模块激活即 `taunt.cancel()` |
+| v5.5 + v5.6 | 雷烟规避、抓钩骑泰坦、蹭墙跳、北极星找枪线；gnut 加 `hz:`（投掷物）/`sm:`（电烟）token |
+| v5.4 | 击杀后社区嘲讽（3 人格 5 风格），安全门控：掉血 / 敌 900~1500u / 骑乘 160u / 捡电池 |
+| v5.3.5 | 泰坦拟人化收尾：卡视野拉扯（trace 判左右掩体 120u/95u）、北极星满蓄力、被偷电池下机捡回 |
+| v5.3.2 | 泰坦墙角脱困：4 向墙距 + V 型墙角口袋 + 门口拉扯 |
+| v5.3.1 | 首个公开版：相对上游的隐私清理、个人路径改相对 + `TF2BOT_MOBILITY_DIR`、ConVar 默认值修复 |
+
+判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 `（900ms 限频，写入 `R2Northstar/logs/nslog*.txt`）。
 
 ## 真人 MVP 探针
 
