@@ -50,12 +50,14 @@ pub(super) mod v59_apply;
 // v6.0 + v6.1 双通道跑打投影 + 三档拟人 (参考包 bp_ort_v6.0_v6.1_merged_2026-12-28)
 // 三个参考模块本体 0 改动, 在 lib.rs 用 #[path] 声明为 crate 级模块
 pub(super) mod v60_apply;
+pub(super) mod v62_apply;
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);
     v58_apply::reset(); // v5.8: 清空战报追踪器 (换局/换图)
     v59_apply::reset(); // v5.9: 清空听声记忆/受击反应状态
     v60_apply::reset(); // v6.0: 清空身体方向 capture 缓存
+    v62_apply::reset(); // v6.2: 清空掩体缓存
 }
 
 pub(super) fn get_cmd(
@@ -269,8 +271,21 @@ pub(super) fn get_cmd(
             }
             // v5.9 听声辨位与受击反击: 铁驭受击扭身/跳蹲/残血撤掩体 + 战术技能
             // (铁驭瞄准不动: 仍由 v4.6 受击急转 / v5.1.1 听声回头 / human_aim 负责)
+            let v59_active = if !v55_active && !v57_active {
+                v59_apply::iron_tick_and_apply_v59(&mut cmd, player, &helper, local_data)
+            } else {
+                false
+            };
+            // v6.2 去挂感 + 赶路胸口水平预瞄 + 长枪掩体纪律 + 飞天防空防扎堆
+            // (v5.9 听声瞥枪接管镜头的那一 tick 让位; v6.0 之前跑, 好让双通道按最终视角投影)
             if !v55_active && !v57_active {
-                v59_apply::iron_tick_and_apply_v59(&mut cmd, player, &helper, local_data);
+                v62_apply::iron_tick_and_apply_v62(
+                    &mut cmd,
+                    player,
+                    &helper,
+                    local_data,
+                    v59_active,
+                );
             }
             // v6.0 + v6.1 双通道混合器: tick 末尾统一「世界→最终视角」投影 + 武器腰射策略 + 开火不锁脚
             // 排在 taunt 之前 (嘲讽是显式停脚, 必须由它最后覆写)

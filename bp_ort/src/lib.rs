@@ -57,6 +57,18 @@ mod weapon_mobility_policy_v6_0;
 #[path = "bots/cmds/sweaty_human_preset_v6.1.rs"]
 mod sweaty_human_preset_v6_1;
 
+// v6.2 去挂感瞄准 + 赶路预瞄 + 长枪掩体纪律 + 飞天防空防扎堆
+// 参考包 bp_ort_v6.2_human_aim_movement_discipline_2026-12-28；参考模块本体 0 改动 (文件名带点 → #[path])
+#[allow(dead_code)]
+#[path = "bots/cmds/aim_de_robot_and_preaim_v6.2.rs"]
+mod aim_de_robot_and_preaim_v6_2;
+#[allow(dead_code)]
+#[path = "bots/cmds/scoped_cover_discipline_v6.2.rs"]
+mod scoped_cover_discipline_v6_2;
+#[allow(dead_code)]
+#[path = "bots/cmds/pilot_air_bias_and_anti_clump_v6.2.rs"]
+mod pilot_air_bias_and_anti_clump_v6_2;
+
 pub struct HooksPlugin {
     pub bots: Bots,
     pub disguise: Disguise,

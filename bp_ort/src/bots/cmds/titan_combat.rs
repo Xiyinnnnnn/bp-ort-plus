@@ -1114,6 +1114,11 @@ pub(super) fn titan_combat(
         );
     }
 
+    // ===== v6.2 泰坦赶路预瞄: 无视野目标时把枪口稳在胸口水平线 / 听声架枪 (不碰走位) =====
+    if !v57_t_active {
+        crate::bots::cmds::v62_apply::titan_tick_and_apply_v62(&mut cmd, player, helper, local_data);
+    }
+
     // ===== v6.0 双通道混合器: 泰坦开火不锁脚 + 末尾统一世界→视角投影 (v5.7 接管则让位) =====
     crate::bots::cmds::v60_apply::titan_tick_and_apply_v60(
         &mut cmd,

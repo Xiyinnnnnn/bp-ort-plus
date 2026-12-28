@@ -434,6 +434,24 @@ fn iron_preaim_tick(
     true
 }
 
+/// v6.2: 最近仍然新鲜的听声线索位置 (1.6s 内权重最高一条) —— 给赶路预瞄 / 抬头防空用
+pub(super) fn latest_cue_pos(my_idx: usize, now: f32) -> Option<[f32; 3]> {
+    let g = global().lock();
+    let b = g.bots.get(&my_idx)?;
+    let mut best: Option<([f32; 3], f32)> = None;
+    for c in b.audio.cues.iter() {
+        let age = now - c.heard_at;
+        if age < 0.0 || age > 1.6 {
+            continue;
+        }
+        let w = c.priority * (1.0 - age / 3.4).max(0.0);
+        if best.map_or(true, |(_, bw)| w > bw) {
+            best = Some((c.est_pos, w));
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
 /// 返回 true = 本 tick v5.9 铁驭层激活 (受击反应 或 听声预瞄 任一)
 pub(super) fn iron_tick_and_apply_v59(
     cmd: &mut CUserCmd,

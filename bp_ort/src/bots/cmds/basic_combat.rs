@@ -1090,7 +1090,7 @@ fn local_dir(origin: Vector3, target: Vector3, dir: Vector3) -> (f32, f32) {
 }
 
 /// v4.15: 8 方向掩体评分 (能断敌人视线 +45 / 头顶有顶 +24(对泰坦 +50) / 近柱 +22)
-fn pick_best_cover(
+pub(super) fn pick_best_cover(
     helper: &CUserCmdHelper,
     player: &mut CPlayer,
     origin: Vector3,
@@ -1388,7 +1388,9 @@ pub(super) fn human_aim(
 
     let now = helper.globals.curTime;
     // v6.1 三档拟人预设 (参考包 sweaty_human_preset_v6.1; 默认 SweatyAce)
-    let p = super::v60_apply::preset();
+    // v6.2: SweatyAce 的铁驭瞄准数值被 HumanVeteranAimProfile 顶掉 (去挂感 / 靠预瞄与身法打强度)
+    let p = super::v62_apply::pilot_preset();
+    let prof = super::v62_apply::aim_profile();
     let track_scale = p.pilot_track_deg_per_sec / 310.0; // Veteran = 1.0 (旧基线)
     let flick_scale = p.pilot_flick_deg_per_sec / 445.0;
     // v3.8: dt 上限压到 0.025 防弹簧发散(掉帧时 Euler 不稳定)
@@ -1407,6 +1409,15 @@ pub(super) fn human_aim(
     if local_data.aim_target_idx != target_idx {
         local_data.aim_target_idx = target_idx;
         local_data.aim_target_since = now;
+        // v6.2: 切目标那一刻准星已经在预瞄角 ±22° 内 → 反应延迟走 preaimed 档 (0.085s)
+        let daim = if local_data.aim_boot {
+            let dy = wrap_yaw_delta(exact.y - local_data.aim_cur.y);
+            let dp = exact.x - local_data.aim_cur.x;
+            (dy * dy + dp * dp).sqrt()
+        } else {
+            999.0
+        };
+        local_data.v62_preaimed = daim <= 22.0;
         local_data.aim_phase = thread_rng().gen_range(0. .. 6.2831855);
         // v6.1: 抖动区间 = 预设 max-min (旧值 0..0.14)
         let jr = (p.pilot_acquire_delay_max_s - p.pilot_acquire_delay_min_s).max(0.0);
@@ -1436,6 +1447,10 @@ pub(super) fn human_aim(
     } else if is_titan {
         // v4.22 (参考包 v4.9.2): 泰坦反应延迟与铁驭解耦 (重火力 0.10s / 其他 0.14s)
         titan_optics(local_data.titan).acquire_delay_s
+    } else if local_data.v62_preaimed {
+        // v6.2: 已经预瞄到位 → 用 profile 的 preaimed 档 (0.085/0.15 ≈ 0.567 倍 min), 不加抖动
+        p.pilot_acquire_delay_min_s
+            * (prof.preaimed_acquire_delay_s / prof.acquire_delay_min_s.max(0.001))
     } else {
         // v6.1: 基线延迟换预设 min (旧 0.30)
         p.pilot_acquire_delay_min_s + local_data.aim_acquire_jit + air_extra
@@ -1444,6 +1459,27 @@ pub(super) fn human_aim(
         local_data.aim_goal = exact;
     }
     let mut desired = local_data.aim_goal;
+
+    // v6.2 首次甩枪轻微过冲/回稳 (参考包 initial_overshoot_deg): 0.22s 线性衰减回落
+    // 只在「上一帧没在甩 → 这一帧要甩」的沿触发 (铁驭专用; 泰坦走 titan_optics 不掺)
+    if !is_titan {
+        let pe_y = wrap_yaw_delta(desired.y - local_data.aim_cur.y);
+        let pe_p = desired.x - local_data.aim_cur.x;
+        let pe_len = (pe_y * pe_y + pe_p * pe_p).sqrt();
+        let flicking = pe_len > 7.5;
+        if flicking && !local_data.v62_flick_prev {
+            local_data.v62_over_t = now;
+            local_data.v62_over_dir_y = if pe_y >= 0.0 { 1.0 } else { -1.0 };
+            local_data.v62_over_dir_p = if pe_p >= 0.0 { 1.0 } else { -1.0 };
+        }
+        local_data.v62_flick_prev = flicking;
+        let age = now - local_data.v62_over_t;
+        if age >= 0.0 && age < 0.22 {
+            let k = 1.0 - age / 0.22;
+            desired.y += local_data.v62_over_dir_y * prof.initial_overshoot_deg * k;
+            desired.x += local_data.v62_over_dir_p * prof.initial_overshoot_deg * k * 0.6;
+        }
+    }
 
     // 目标越快, 误差放大越多 (低频谐波, 不逐帧随机 -> 镜头不抖)
     let spd = target_spd;
@@ -2536,7 +2572,7 @@ fn zipline_nodes(now: f32, helper: &CUserCmdHelper) -> Vec<Vector3> {
 
 /// v3.9 全局 3D 机动控制器: 赶路 / 绕后 / 冲战线 / 追杀 都调 (不只交火分支)
 /// v3.9.1: 头顶 72u 净空检测 (卡天花板根源: 矮顶下也按 Jump)
-fn head_blocked(helper: &CUserCmdHelper, player: &mut CPlayer, origin: Vector3) -> bool {
+pub(super) fn head_blocked(helper: &CUserCmdHelper, player: &mut CPlayer, origin: Vector3) -> bool {
     let (f, _) = view_rate(helper, origin, origin + Vector3::new(0., 0., 72.), player, false);
     f < 0.90
 }

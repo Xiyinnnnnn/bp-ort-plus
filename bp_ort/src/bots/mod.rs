@@ -297,6 +297,15 @@ pub(super) struct BotData {
     v57_last_fire_t: f32,
     /// v5.7.2: 泰坦自己放电子烟的时刻 (留烟反骑乘 / 烟雾阵营缺失时的兜底)
     v57_own_smoke_t: f32,
+    // ---- v6.2 去挂感瞄准 (参考包 aim_de_robot_and_preaim_v6.2): 预瞄加速反应 + 首次甩枪过冲 ----
+    /// 切目标那一刻准星已经在预瞄角附近 (<= 22°)
+    v62_preaimed: bool,
+    /// 上一帧是否在甩枪 (只在 false→true 沿触发过冲)
+    v62_flick_prev: bool,
+    /// 过冲起始时刻 + 方向 (y=偏航, p=俯仰)
+    v62_over_t: f32,
+    v62_over_dir_y: f32,
+    v62_over_dir_p: f32,
 }
 
 #[derive(Debug)]
