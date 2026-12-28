@@ -623,7 +623,11 @@ pub(super) fn titan_tick_and_apply_v59(
         smoke_ready: now >= local_data.titan_smoke_next,
         is_rodeod: is_rodeod_now(origin, team, now, helper),
         // titan_recent_dmg 是 0..1 血比 → 换回绝对伤害 (参考模块阈值 850/900)
-        recent_burst_dmg: local_data.titan_recent_dmg * max_hp as f32,
+        // v6.1: 按预设 titan_defensive_react_dmg 折算 —— 参考模块本体 0 改动, 只缩放喂进去的伤害
+        //       (阈值 850 对齐到预设值; 第二个 900 阈值同比例跟随, 近似口径)
+        recent_burst_dmg: local_data.titan_recent_dmg
+            * max_hp as f32
+            * (850.0 / super::v60_apply::preset().titan_defensive_react_dmg.max(1.0)),
         last_hit_time: b.last_dmg_t,
         last_attacker_pos: att_pos,
         attacker_is_behind,

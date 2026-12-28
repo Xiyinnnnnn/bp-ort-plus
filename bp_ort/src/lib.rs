@@ -45,6 +45,18 @@ mod hit_react_evade_v5_9;
 #[path = "bots/cmds/titan_audio_and_hit_react_v5.9.1.rs"]
 mod titan_audio_and_hit_react_v5_9_1;
 
+// v6.0 + v6.1 双通道跑打投影 + 三档高强度拟人 (参考包 bp_ort_v6.0_v6.1_merged_2026-12-28)
+// 参考模块本体 0 改动 (文件名带点 → 用 #[path] 声明成合法模块名)
+#[allow(dead_code)]
+#[path = "bots/cmds/dual_channel_mixer_v6.0.rs"]
+mod dual_channel_mixer_v6_0;
+#[allow(dead_code)]
+#[path = "bots/cmds/weapon_mobility_policy_v6.0.rs"]
+mod weapon_mobility_policy_v6_0;
+#[allow(dead_code)]
+#[path = "bots/cmds/sweaty_human_preset_v6.1.rs"]
+mod sweaty_human_preset_v6_1;
+
 pub struct HooksPlugin {
     pub bots: Bots,
     pub disguise: Disguise,

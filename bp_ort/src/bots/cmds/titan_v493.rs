@@ -15,12 +15,17 @@ pub struct TitanOptics {
 /// 参考包 v4.9.2: 泰坦专属感知 (与铁驭 55/42 + 0.30s 反应彻底解耦)
 pub fn titan_optics(class: TC) -> TitanOptics {
     let heavy = matches!(class, TC::Legion | TC::Tone | TC::Monarch | TC::Ion);
+    // v6.1 三档拟人预设 (参考包 sweaty_human_preset_v6.1; 默认 SweatyAce)
+    // 反应延迟 / 转枪角速度 / 开火锥角缩放 直接吃预设 (Veteran 时接近旧值)
+    let p = crate::bots::cmds::v60_apply::preset();
+    let base_cone: f32 = if class == TC::Legion { 8.5 } else { 6.5 };
+    let _ = heavy; // 旧 heavy 分支已被预设取代 (保留变量防误读)
     TitanOptics {
         half_hfov_deg: 80.0,
         half_vfov_deg: 55.0,
-        acquire_delay_s: if heavy { 0.10 } else { 0.14 },
-        max_turn_deg_per_sec: 320.0,
-        fire_cone_deg: if class == TC::Legion { 8.5 } else { 6.5 },
+        acquire_delay_s: p.titan_acquire_delay_s,
+        max_turn_deg_per_sec: p.titan_turn_deg_per_sec,
+        fire_cone_deg: base_cone * p.titan_fire_cone_scale,
         ignore_blindspot_on_fire_dist: 900.0,
     }
 }

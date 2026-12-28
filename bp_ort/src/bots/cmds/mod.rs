@@ -47,11 +47,15 @@ pub(super) mod titan_killfeed_adapter_v581; // v5.8.1: 泰坦轻量化接入战�
 // v5.9 + v5.9.1 听声辨位与受击反击 (参考包 bp_ort_v5.9_audio_hit_react_complete_2026-12-28)
 // 三个参考模块本体 0 改动, 在 lib.rs 用 #[path] 声明为 crate 级模块
 pub(super) mod v59_apply;
+// v6.0 + v6.1 双通道跑打投影 + 三档拟人 (参考包 bp_ort_v6.0_v6.1_merged_2026-12-28)
+// 三个参考模块本体 0 改动, 在 lib.rs 用 #[path] 声明为 crate 级模块
+pub(super) mod v60_apply;
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);
     v58_apply::reset(); // v5.8: 清空战报追踪器 (换局/换图)
     v59_apply::reset(); // v5.9: 清空听声记忆/受击反应状态
+    v60_apply::reset(); // v6.0: 清空身体方向 capture 缓存
 }
 
 pub(super) fn get_cmd(
@@ -243,6 +247,9 @@ pub(super) fn get_cmd(
         },
         4..=10 => {
             let mut cmd = basic_combat::basic_combat(player, &helper, sim_type, local_data, shared);
+            // v6.0 双通道: basic_combat 出口立刻把「身体方向」反解成世界 XY 存下来
+            // (后面 v55/v57/v58/v59 会改视角 —— 抓钩/捏雷/滑铲跳/听声瞥枪/蹲射)
+            v60_apply::pilot_capture_body(&cmd, player);
             // v5.5+v5.6 合并包: 雷烟规避 > 抓钩骑泰坦 > 蹭墙跳 (激活时已把 taunt.cancel())
             let v55_active = v55_v56_apply::iron_tick_and_apply(&mut cmd, player, &helper, local_data);
             // v5.7 完整合并包: 铁驭反泰坦节奏 / 捏雷空爆 / 滑铲跳 (v5.5 已接管本 tick 则让位)
@@ -264,6 +271,11 @@ pub(super) fn get_cmd(
             // (铁驭瞄准不动: 仍由 v4.6 受击急转 / v5.1.1 听声回头 / human_aim 负责)
             if !v55_active && !v57_active {
                 v59_apply::iron_tick_and_apply_v59(&mut cmd, player, &helper, local_data);
+            }
+            // v6.0 + v6.1 双通道混合器: tick 末尾统一「世界→最终视角」投影 + 武器腰射策略 + 开火不锁脚
+            // 排在 taunt 之前 (嘲讽是显式停脚, 必须由它最后覆写)
+            if !v55_active && !v57_active {
+                v60_apply::pilot_tick_and_apply_v60(&mut cmd, player, &helper, local_data);
             }
             // v5.4 (参考包 community_taunts): 击杀后社区嘲讽 —— 必须排在所有机动/战斗/Layer0/蓄力之后覆写
             if !v55_active && !v57_active {

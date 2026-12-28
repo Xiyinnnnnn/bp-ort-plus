@@ -1079,6 +1079,9 @@ pub(super) fn titan_combat(
     // v4.15: 泰坦反发呆看门狗 (速度 <95u/s 持续 0.9s → 强推 + 起跳破僵局)
     engage_watchdog(&mut cmd, local_data, helper, player, 0);
 
+    // v6.0 双通道: 主走位决策已定 → 把身体方向反解成世界 XY (v57/v58/v59 之后还要改视角)
+    crate::bots::cmds::v60_apply::titan_capture_body(&cmd, player);
+
     // ===== v5.7 完整合并包 (参考包 bp_ort_v5.7_complete + v5.7.2): 泰坦侧统一结算 =====
     // 必须排在 anti_facewall / engage_watchdog 之后 —— 核爆逃生与留烟反骑乘的走位不许被它们覆写
     let v57_t_active = crate::bots::cmds::v57_apply::titan_tick_and_apply(
@@ -1110,6 +1113,15 @@ pub(super) fn titan_combat(
             v57_ctx.has_los,
         );
     }
+
+    // ===== v6.0 双通道混合器: 泰坦开火不锁脚 + 末尾统一世界→视角投影 (v5.7 接管则让位) =====
+    crate::bots::cmds::v60_apply::titan_tick_and_apply_v60(
+        &mut cmd,
+        player,
+        helper,
+        local_data,
+        v57_t_active,
+    );
 
     cmd.camera_angles = cmd.world_view_angles;
     cmd

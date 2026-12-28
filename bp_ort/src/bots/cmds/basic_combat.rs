@@ -1387,6 +1387,10 @@ pub(super) fn human_aim(
     use std::sync::atomic::Ordering;
 
     let now = helper.globals.curTime;
+    // v6.1 三档拟人预设 (参考包 sweaty_human_preset_v6.1; 默认 SweatyAce)
+    let p = super::v60_apply::preset();
+    let track_scale = p.pilot_track_deg_per_sec / 310.0; // Veteran = 1.0 (旧基线)
+    let flick_scale = p.pilot_flick_deg_per_sec / 445.0;
     // v3.8: dt 上限压到 0.025 防弹簧发散(掉帧时 Euler 不稳定)
     let dt = if local_data.aim_last_time <= 0. {
         1. / 60.
@@ -1404,7 +1408,13 @@ pub(super) fn human_aim(
         local_data.aim_target_idx = target_idx;
         local_data.aim_target_since = now;
         local_data.aim_phase = thread_rng().gen_range(0. .. 6.2831855);
-        local_data.aim_acquire_jit = thread_rng().gen_range(0. .. 0.14); // v4.7.1 确认延迟抖动
+        // v6.1: 抖动区间 = 预设 max-min (旧值 0..0.14)
+        let jr = (p.pilot_acquire_delay_max_s - p.pilot_acquire_delay_min_s).max(0.0);
+        local_data.aim_acquire_jit = if jr > 0.0 {
+            thread_rng().gen_range(0. .. jr)
+        } else {
+            0.0
+        }; // v4.7.1 确认延迟抖动
         local_data.aim_vel = Vector3::ZERO; // v3.8 切目标清惯性
     }
 
@@ -1427,7 +1437,8 @@ pub(super) fn human_aim(
         // v4.22 (参考包 v4.9.2): 泰坦反应延迟与铁驭解耦 (重火力 0.10s / 其他 0.14s)
         titan_optics(local_data.titan).acquire_delay_s
     } else {
-        0.30 + local_data.aim_acquire_jit + air_extra
+        // v6.1: 基线延迟换预设 min (旧 0.30)
+        p.pilot_acquire_delay_min_s + local_data.aim_acquire_jit + air_extra
     }; // v3.8 削弱: 反应 0.18→0.30
     if now - local_data.aim_target_since >= reaction {
         local_data.aim_goal = exact;
@@ -1478,8 +1489,13 @@ pub(super) fn human_aim(
     if react_boost {
         k *= if is_titan { 1.5 } else { 1.9 }; // v4.6 受击急转甩枪
     }
+    if !is_titan {
+        // v6.1: 跟枪/甩枪增益按预设缩放 (Veteran = 1.0)
+        k *= if flick { flick_scale } else { track_scale };
+    }
     if fast_air {
-        k *= 0.69; // v4.7.1: 高速空中目标跟踪增益打折 (5.2/7.5)
+        // v4.7.1: 高速空中目标跟踪增益打折 (旧 0.69) → v6.1 按空中散布惩罚缩放 (1.0 - 0.31*scale)
+        k *= 1.0 - 0.31 * p.pilot_air_spread_penalty_scale;
     }
     let c = 2. * 0.78 * k.sqrt();
 
@@ -1494,7 +1510,8 @@ pub(super) fn human_aim(
     } else if react_boost {
         420.
     } else {
-        250.
+        // v6.1: 铁驭最大跟踪角速度按预设缩放 (旧 250)
+        250. * track_scale
     };
     for _ in 0..sub_steps {
         let ey = wrap_yaw_delta(desired.y - local_data.aim_cur.y);
@@ -1522,7 +1539,7 @@ pub(super) fn human_aim(
         } else if react_boost {
             380.
         } else {
-            260.
+            260. * track_scale // v6.1: 单帧角速度硬钳位按预设缩放 (旧 260)
         } * dt_c;
         let dy = wrap_yaw_delta(local_data.aim_cur.y - prev_yaw);
         if dy.abs() > max_step {
@@ -1559,14 +1576,16 @@ pub(super) fn human_aim(
             base
         }
     } else {
-        match wc {
+        // v6.1: 铁驭开火锥角整体乘预设缩放 (旧: 2.8 / 4.2 / 5.5 / 7.0 / 3.5 / 4.5)
+        let base_cone: f32 = match wc {
             1 => 2.8,
             2 => 4.2,
             3 => 5.5,
             4 => 7.0,
             5 => 3.5,
             _ => 4.5,
-        }
+        };
+        base_cone * p.pilot_fire_cone_scale
     };
 
     // v4.7.1 视觉死角门控: 目标不在正面 ±55°(水平)/±42°(垂直) 内不开火 (受击反打除外)
@@ -1635,7 +1654,9 @@ fn human_combat_move(
         } else {
             -local_data.strafe_dir
         };
-        local_data.strafe_next = now + 0.28 + rng.gen_range(0. .. 0.4);
+        // v6.1: 换向间隔按预设 (旧 0.28 + 0..0.40, 均值 0.48 ≈ Veteran 0.42)
+        local_data.strafe_next =
+            now + super::v60_apply::preset().pilot_strafe_switch_interval_s * (0.70 + rng.gen_range(0. .. 0.60));
     }
 
     let on_ground =
@@ -1687,10 +1708,13 @@ fn human_combat_move(
             }
         }
         if now < local_data.evade_until {
+            // v6.1: 闪避起跳概率按预设 (旧 0.35 ≈ Veteran 0.62 的 0.5645 倍)
+            let jump_prob = (super::v60_apply::preset().pilot_evade_jump_prob * 0.5645)
+                .clamp(0.05, 0.85) as f64;
             cmd.move_ = Vector3::new(0.0, local_data.evade_dir, 0.);
             if on_ground {
                 cmd.buttons |= Action::Forward as u32;
-                if !head_low && rng.gen_bool(0.35) {
+                if !head_low && rng.gen_bool(jump_prob) {
                     cmd.buttons |= Action::Jump as u32;
                     cmd.move_.z = 1.0;
                     local_data.last_jump_time = now;
@@ -1919,7 +1943,8 @@ fn aggro_pick_target<'a>(
 
         let hp = t.m_iHealth;
         if (hp as f32) < 35. {
-            score += 25.;
+            // v6.1: 残血补刀激进率按预设 (旧 25 ≈ Veteran 0.62)
+            score += 25. * (super::v60_apply::preset().finish_low_hp_commit_prob / 0.62);
         }
 
         if d < 1600. {
@@ -3017,10 +3042,17 @@ pub(super) fn update_damage_react(
     local_data.dmg_hp_prev = hp;
     if let Some(a) = att {
         if local_data.react_until <= now || local_data.react_idx != a {
-            let jitter: f32 = thread_rng().gen_range(0. .. 0.12);
+            // v6.1: 受击反应延迟换预设 (旧 0.16 + 0..0.12)
+            let pr = super::v60_apply::preset();
+            let rj = (pr.pilot_hit_react_delay_max_s - pr.pilot_hit_react_delay_min_s).max(0.0);
+            let jitter: f32 = if rj > 0.0 {
+                thread_rng().gen_range(0. .. rj)
+            } else {
+                0.0
+            };
             local_data.react_idx = a;
             local_data.react_start = now;
-            local_data.react_delay = 0.16 + jitter;
+            local_data.react_delay = pr.pilot_hit_react_delay_min_s + jitter;
             local_data.react_until = now + 2.8;
         }
     }
