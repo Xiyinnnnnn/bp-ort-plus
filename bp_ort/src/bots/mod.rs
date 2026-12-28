@@ -168,7 +168,6 @@ pub(super) struct BotData {
     evade_next: f32,
     slide_until: f32,
     seen_kills: i32,
-    teabag_until: f32,
     zipline_next: f32,
     mob_zipline_ok: u32,
     mob_slide_ok: u32,
@@ -246,6 +245,10 @@ pub(super) struct BotData {
     titan_facewall_until: f32,
     titan_facewall_side: f32,
     titan_stuck_since: f32,
+    // ---- v5.3.2 (参考包 v5.2.1): 泰坦墙角口袋脱困 / 门口拉扯 (4 向墙距) ----
+    titan_corner_escape_until: f32,
+    titan_corner_escape_move: [f32; 2],
+    titan_corner_strafe_dir: f32,
     // ---- v4.18b (参考包 v4.7/.1): 下机捡电池 / 反抽帧确认延迟 ----
     battery_run_until: f32,
     titan_disembark_cd: f32,
@@ -269,6 +272,12 @@ pub(super) struct BotData {
     titan_role: Option<crate::bots::cmds::titan_v52::TitanSquadRole>,
     titan_role_class: Option<shared::classes::TitanClass>,
     titan_aim_cone: f32,
+    // ---- v5.3.5 (参考包 v5.3 拟人化收尾): 北极星满蓄力 / 被偷电池捡回 / 骑乘事件记忆 ----
+    titan_northstar_charge: crate::bots::cmds::titan_v53::NorthstarChargeState,
+    titan_reclaim: crate::bots::cmds::titan_v53::ReclaimBatteryState,
+    titan_rodeoed_prev: bool,
+    // ---- v5.4 (参考包 community_taunts): 击杀后社区嘲讽状态机 (铁驭+泰坦通用) ----
+    pub(super) taunt: crate::bots::cmds::taunt_v54::TauntState,
 }
 
 #[derive(Debug)]

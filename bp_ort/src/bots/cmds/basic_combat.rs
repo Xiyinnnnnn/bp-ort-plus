@@ -2131,16 +2131,25 @@ fn npc_combat(
 
 /// v3.6 读脚本 `TF2BOT_OfflineAggroHints()` 返回的提示串, 1s 缓存
 /// 格式 "r:<killerIdx>:<victimTeam>;f:<carrierIdx>:0;"
-#[derive(Clone, Default)]
-struct ScriptHints {
-    tokens: Vec<(u8, usize, i32)>,
-    kills: Vec<(usize, i32)>, // v4.1: 每个 bot 的击杀数 (gnut token "kills:idx:n")
-    smokes: Vec<(f32, f32, f32)>,
-    anchors: Vec<(f32, f32, f32)>, // v3.9.1: 预烘焙勾爪锚点 (map_routes_*.json -> gnut 回填)
-    mapname: String,                // v47: gnut token "mp:<map>" (用来加载 tf2bot_mobility/<map>.txt)
+/// v5.4: 每个 bot 的最近一次击杀 (gnut token "kills:idx:n:isTitan:x:y:z")
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct KillHint {
+    pub idx: usize,
+    pub count: i32,
+    pub victim_titan: bool,
+    pub pos: [f32; 3],
 }
 
-fn script_aggro_hints(now: f32) -> ScriptHints {
+#[derive(Clone, Default)]
+pub(super) struct ScriptHints {
+    pub(super) tokens: Vec<(u8, usize, i32)>,
+    pub(super) kills: Vec<KillHint>, // v4.1 token, v5.4 扩成带受害者类型/坐标
+    pub(super) smokes: Vec<(f32, f32, f32)>,
+    pub(super) anchors: Vec<(f32, f32, f32)>, // v3.9.1: 预烘焙勾爪锚点 (map_routes_*.json -> gnut 回填)
+    pub(super) mapname: String,                // v47: gnut token "mp:<map>" (用来加载 tf2bot_mobility/<map>.txt)
+}
+
+pub(super) fn script_aggro_hints(now: f32) -> ScriptHints {
     use parking_lot::Mutex;
     use std::sync::OnceLock;
 
@@ -2193,7 +2202,21 @@ fn script_aggro_hints(now: f32) -> ScriptHints {
                         if let (Ok(i), Ok(c)) =
                             (parts[1].parse::<usize>(), parts[2].parse::<i32>())
                         {
-                            sh.kills.push((i, c));
+                            // v5.4: "kills:idx:n:isTitan:x:y:z" (旧 3 段格式退化成 victim=pilot/原点)
+                            let mut kh = KillHint {
+                                idx: i,
+                                count: c,
+                                ..KillHint::default()
+                            };
+                            if parts.len() >= 7 {
+                                kh.victim_titan = parts[3].parse::<i32>().unwrap_or(0) != 0;
+                                kh.pos = [
+                                    parts[4].parse::<f32>().unwrap_or(0.),
+                                    parts[5].parse::<f32>().unwrap_or(0.),
+                                    parts[6].parse::<f32>().unwrap_or(0.),
+                                ];
+                            }
+                            sh.kills.push(kh);
                         }
                         continue;
                     }
@@ -2426,34 +2449,7 @@ pub(super) fn mobility_tick(
     mob_sample(local_data, now, !on_ground, speed_xy);
     let mut rng = thread_rng();
 
-    // ---- v4.1 连蹲嘲讽: gnut kills token 增长 -> 18% 概率原地连蹲 0.65s ----
-    {
-        let hpk = script_aggro_hints(now);
-        let my_idx = get_player_index(player);
-        for (hidx, hcnt) in hpk.kills.iter() {
-            if *hidx == my_idx {
-                if *hcnt > local_data.seen_kills
-                    && local_data.seen_kills > 0
-                    && rng.gen_bool(0.18)
-                {
-                    local_data.teabag_until = now + 0.65;
-                }
-                local_data.seen_kills = *hcnt;
-            }
-        }
-    }
-    if now < local_data.teabag_until {
-        let cycle = ((now * 9.0) as i32) % 2;
-        if cycle == 0 {
-            cmd.buttons |= Action::Duck as u32;
-        } else {
-            cmd.buttons &= !(Action::Duck as u32);
-        }
-        cmd.move_ = Vector3::ZERO;
-        cmd.world_view_angles.y =
-            wrap_yaw_delta(cmd.world_view_angles.y + (now * 16.0).sin() * 2.5);
-        return;
-    }
+    // v5.4: v4.1 的「连蹲嘲讽」块已移交给 cmds/taunt_v54.rs (铁驭+泰坦通用, 有安全门控)
 
     // ---- v4.1 滑索: 路线附近有滑索节点且方向一致 -> 贴上去按 Use 挂 ----
     for z in zipline_nodes(now, helper).iter() {

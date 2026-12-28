@@ -87,6 +87,9 @@ string tf2botAggroHints = ""
 array<int> tf2botKdKills = []
 array<int> tf2botKdDeaths = []
 array<float> tf2botKdNextReroll = []
+// v5.4: 最近一次击杀的受害者类型 (1=泰坦) 与坐标 —— 给 DLL 嘲讽模块挑动作/低头看包
+array<int> tf2botLastKillTitan = []
+array<vector> tf2botLastKillPos = []
 // v4.1: 上把死在哪 (复活换线记忆) + 公屏互动限流
 array<vector> tf2botLastDeathPos = []
 array<float> tf2botLastDeathTime = []
@@ -504,11 +507,15 @@ void function TF2BOT_OfflineTitanHunters_Run()
 	tf2botKdKills = []
 	tf2botKdDeaths = []
 	tf2botKdNextReroll = []
+	tf2botLastKillTitan = []
+	tf2botLastKillPos = []
 	for ( int kd = 0; kd < 64; kd++ )
 	{
 		tf2botKdKills.append( 0 )
 		tf2botKdDeaths.append( 0 )
 		tf2botKdNextReroll.append( 0.0 )
+		tf2botLastKillTitan.append( 0 )
+		tf2botLastKillPos.append( Vector( 0, 0, 0 ) )
 	}
 	tf2botLastDeathPos = []
 	tf2botLastDeathTime = []
@@ -1283,6 +1290,12 @@ void function TF2BOT_OfflineOnPlayerKilled( entity victim, entity attacker, var 
 	// v3.9.5 K/D 统计 (只统计 bot 的)
 	if ( ai < tf2botKdKills.len() )
 		tf2botKdKills[ ai ]++
+	// v5.4: 记下这次击杀的受害者类型与位置 (给嘲讽模块)
+	if ( ai < tf2botLastKillTitan.len() )
+	{
+		tf2botLastKillTitan[ ai ] = victim.IsTitan() ? 1 : 0
+		tf2botLastKillPos[ ai ] = victim.GetOrigin()
+	}
 	int vi = victim.GetPlayerIndex()
 	if ( vi >= 0 && vi < tf2botKdDeaths.len() && victim.IsBot() )
 	{
@@ -1452,7 +1465,15 @@ void function TF2BOT_OfflineRefreshAggroHints()
 			continue
 		int kidx = kp.GetPlayerIndex()
 		if ( kidx >= 0 && kidx < tf2botKdKills.len() )
-			s += "kills:" + kidx + ":" + tf2botKdKills[ kidx ] + ";"
+		{
+			int kvTitan = 0
+			vector kvPos = Vector( 0, 0, 0 )
+			if ( kidx < tf2botLastKillTitan.len() )
+				kvTitan = tf2botLastKillTitan[ kidx ]
+			if ( kidx < tf2botLastKillPos.len() )
+				kvPos = tf2botLastKillPos[ kidx ]
+			s += "kills:" + kidx + ":" + tf2botKdKills[ kidx ] + ":" + kvTitan + ":" + int( kvPos.x ) + ":" + int( kvPos.y ) + ":" + int( kvPos.z ) + ";"
+		}
 	}
 
 	// ---- v4.1: 终局 gg (一次) ----

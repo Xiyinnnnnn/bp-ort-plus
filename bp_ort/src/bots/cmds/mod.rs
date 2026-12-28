@@ -22,6 +22,8 @@ pub(super) mod titan_v501;
 pub(super) mod titan_v502;
 pub(super) mod titan_v51;
 pub(super) mod titan_v52;
+pub(super) mod taunt_v54;
+pub(super) mod titan_v53;
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);
@@ -214,7 +216,12 @@ pub(super) fn get_cmd(
 
             cmd
         },
-        4..=10 => basic_combat::basic_combat(player, &helper, sim_type, local_data, shared),
+        4..=10 => {
+            let mut cmd = basic_combat::basic_combat(player, &helper, sim_type, local_data, shared);
+            // v5.4 (参考包 community_taunts): 击杀后社区嘲讽 —— 必须排在所有机动/战斗/Layer0/蓄力之后覆写
+            taunt_v54::tick_and_apply(&mut cmd, player, &helper, local_data);
+            cmd
+        }
         13..=15 => 'end: {
             let mut cmd = CUserCmd::new_empty(&helper);
 
