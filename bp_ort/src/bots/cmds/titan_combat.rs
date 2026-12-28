@@ -37,6 +37,7 @@ use super::titan_v53::{
     decide_purposeful_titan_move, enforce_northstar_railgun_charge, on_titan_battery_stolen,
     step_reclaim_stolen_battery, KiteReason, ReclaimBatteryPhase,
 };
+use super::v57_apply::TitanV57Ctx;
 use super::basic_combat::{
     dmg_attacker_list, dmg_attackers_of, engage_watchdog, find_closest_battery,
     find_closest_hardpoint, human_aim, rodeo_riders_of, titan_engagement_range,
@@ -200,6 +201,8 @@ pub(super) fn titan_combat(
     let mut ns_has_los = false;
     let mut ns_target_dist = f32::MAX;
     let mut ns_target_pos: Option<Vector3> = None; // v5.6: 北极星找枪线要目标点
+    // v5.7 完整合并包: 泰坦侧上下文 (读盾/团队配合/核爆/蹲射), 末尾交给 v57_apply 统一结算
+    let mut v57_ctx = TitanV57Ctx::default();
 
     if let Some(((target, target_player), should_shoot)) = target {
         let enemy_is_titan =
@@ -236,6 +239,22 @@ pub(super) fn titan_combat(
         ns_has_los = should_shoot;
         ns_target_dist = target_distance;
         ns_target_pos = Some(aim_target);
+        // v5.7: 上下文快照 (下面各层只读不改)
+        v57_ctx = TitanV57Ctx {
+            target_pos: Some(aim_target),
+            target_is_titan: enemy_is_titan,
+            enemy_titan_class: if enemy_is_titan {
+                Some(get_player_titan_class(target_player).unwrap_or_default())
+            } else {
+                None
+            },
+            enemy_hp_ratio: (target_player.m_iHealth as f32
+                / target_player.m_iMaxHealth.max(1) as f32)
+                .clamp(0.0, 1.0),
+            target_dist: target_distance,
+            has_los: should_shoot,
+            landed: false,
+        };
         // v5.3 (参考包 legion_aim_and_no_standoff v5.1): 军团开火锥角 8.5° → 3.6~4.6° 动态 (远/近 + 打铁驭)
         local_data.titan_aim_cone = if own_titan_class == TC::Legion {
             get_legion_aim_tuning(
@@ -354,6 +373,7 @@ pub(super) fn titan_combat(
             // Tone 叠锁 / 浪人铅弹: 目标血量比上一 tick 下降 = 这一 tick 打中了
             let landed = local_data.titan_enemy_hp_prev > 0.0
                 && enemy_hp_ratio < local_data.titan_enemy_hp_prev - 0.0005;
+            v57_ctx.landed = landed; // v5.7 读盾近似要用
             local_data.titan_enemy_hp_prev = enemy_hp_ratio;
 
             // 剧本输入近似: 敌方高爆发开火 = 高爆发机体 + 正在朝我们开火 (引擎没暴露漩涡盾状态)
@@ -797,6 +817,7 @@ pub(super) fn titan_combat(
                 if now_t >= local_data.titan_smoke_next {
                     cmd.buttons |= Action::OffHand0 as u32; // 电子烟 (Ordnance 槽)
                     local_data.titan_smoke_next = now_t + 6.0;
+                    local_data.v57_own_smoke_t = now_t; // v5.7.2: 自己放烟时刻 (留烟反骑乘用)
                 }
                 cmd.move_ = Vector3::new(-0.25, strafe * 0.45, 0.);
             } else if atk_cnt >= 2 && local_data.titan_recent_dmg > 0.28 {
@@ -1057,6 +1078,12 @@ pub(super) fn titan_combat(
 
     // v4.15: 泰坦反发呆看门狗 (速度 <95u/s 持续 0.9s → 强推 + 起跳破僵局)
     engage_watchdog(&mut cmd, local_data, helper, player, 0);
+
+    // ===== v5.7 完整合并包 (参考包 bp_ort_v5.7_complete + v5.7.2): 泰坦侧统一结算 =====
+    // 必须排在 anti_facewall / engage_watchdog 之后 —— 核爆逃生与留烟反骑乘的走位不许被它们覆写
+    crate::bots::cmds::v57_apply::titan_tick_and_apply(
+        &mut cmd, player, helper, local_data, v57_ctx,
+    );
 
     cmd.camera_angles = cmd.world_view_angles;
     cmd

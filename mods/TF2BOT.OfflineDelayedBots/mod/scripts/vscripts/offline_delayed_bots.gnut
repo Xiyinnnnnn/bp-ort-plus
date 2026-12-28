@@ -1455,7 +1455,10 @@ void function TF2BOT_OfflineRefreshAggroHints()
 		if ( tn.find( "smokescreen_traceblocker_vol" ) == null )
 			continue
 		vector o = tv.GetOrigin()
-		s += "sm:" + int( o.x ) + ":" + int( o.y ) + ":" + int( o.z ) + ";"
+		// v5.7.2: 第 5 段 = 烟的阵营 (trace_volume 未必带 team, 取不到就 0 → DLL 侧兜底当己方)
+		int stv_team = 0
+		try { stv_team = tv.GetTeam() } catch ( e ) {}
+		s += "sm:" + int( o.x ) + ":" + int( o.y ) + ":" + int( o.z ) + ":" + stv_team + ";"
 	}
 
 	// ---- v5.5: 敌方投掷物 (手雷/电弧/重力星/火焰星) → DLL hazard_evasion_v5.5 ----

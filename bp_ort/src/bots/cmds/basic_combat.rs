@@ -524,6 +524,12 @@ pub(crate) fn basic_combat(
             local_data.seen_pos = target;
         }
 
+        // v5.7: 目标快照 (v57_apply 的捏雷/滑铲跳要用; 本层只写不读, 不改任何行为)
+        local_data.v57_tgt = target;
+        local_data.v57_tgt_valid = true;
+        local_data.v57_tgt_is_titan = enemy_is_titan;
+        local_data.v57_tgt_visible = should_shoot;
+
         // ---- v4.6 铁驭反泰坦: 绕视线死角 / 偷一枪换位 / 屋顶垂射 / 骑乘偷电池 / 紧急撤离 ----
         if !is_titan && enemy_is_titan {
             let mut tv2 = Vector3::ZERO;
@@ -814,6 +820,9 @@ pub(crate) fn basic_combat(
         cmd.buttons |= Action::Reload as u32;
 
         cmd.world_view_angles.x = 0.;
+        // v5.7: 本 tick 无目标 → 清快照
+        local_data.v57_tgt_valid = false;
+        local_data.v57_tgt_visible = false;
     }
 
     let actions = [
@@ -2154,7 +2163,7 @@ pub(super) struct HazardHint {
 pub(super) struct ScriptHints {
     pub(super) tokens: Vec<(u8, usize, i32)>,
     pub(super) kills: Vec<KillHint>, // v4.1 token, v5.4 扩成带受害者类型/坐标
-    pub(super) smokes: Vec<(f32, f32, f32)>,
+    pub(super) smokes: Vec<(f32, f32, f32, i32)>, // v5.7.2: 加 team (0 = 读不到, DLL 侧兜底)
     pub(super) hazards: Vec<HazardHint>, // v5.5: hz token (投掷物)
 
     pub(super) anchors: Vec<(f32, f32, f32)>, // v3.9.1: 预烘焙勾爪锚点 (map_routes_*.json -> gnut 回填)
@@ -2210,7 +2219,9 @@ pub(super) fn script_aggro_hints(now: f32) -> ScriptHints {
                             parts[2].parse::<f32>(),
                             parts[3].parse::<f32>(),
                         ) {
-                            sh.smokes.push((x, y, z));
+                            // v5.7.2: 第 5 段 = 烟的阵营 (gnut try GetTeam, 读不到就是 0)
+                            let st = parts.get(4).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                            sh.smokes.push((x, y, z, st));
                         }
                         continue;
                     }
@@ -2290,8 +2301,8 @@ fn point_to_segment_dist(p: Vector3, a: Vector3, b: Vector3) -> f32 {
     distance3(p, proj)
 }
 
-fn blocked_by_smoke(a: Vector3, b: Vector3, smokes: &[(f32, f32, f32)]) -> bool {
-    for (x, y, z) in smokes {
+fn blocked_by_smoke(a: Vector3, b: Vector3, smokes: &[(f32, f32, f32, i32)]) -> bool {
+    for (x, y, z, _team) in smokes {
         if point_to_segment_dist(Vector3::new(*x, *y, *z), a, b) < 220. {
             return true;
         }

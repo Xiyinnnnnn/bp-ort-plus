@@ -30,6 +30,15 @@ pub(super) mod grapple_rodeo_v55;
 pub(super) mod wall_parkour_v55;
 pub(super) mod northstar_repo_v56;
 pub(super) mod v55_v56_apply;
+// v5.7 完整合并包 (参考包 bp_ort_v5.7_complete_2026-12-27, 含 v5.7.1 泰坦蹲射)
+pub(super) mod titan_bait_nuke_v57;
+pub(super) mod titan_teamplay_v57;
+pub(super) mod titan_crouch_peek_v571;
+pub(super) mod pilot_anti_titan_v57;
+pub(super) mod pilot_frag_cook_v57;
+pub(super) mod pilot_move_tact_v57;
+pub(super) mod titan_own_smoke_guard_v572; // v5.7.2: 电子烟阵营校验 + 留烟反骑乘
+pub(super) mod v57_apply;
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);
@@ -226,8 +235,11 @@ pub(super) fn get_cmd(
             let mut cmd = basic_combat::basic_combat(player, &helper, sim_type, local_data, shared);
             // v5.5+v5.6 合并包: 雷烟规避 > 抓钩骑泰坦 > 蹭墙跳 (激活时已把 taunt.cancel())
             let v55_active = v55_v56_apply::iron_tick_and_apply(&mut cmd, player, &helper, local_data);
+            // v5.7 完整合并包: 铁驭反泰坦节奏 / 捏雷空爆 / 滑铲跳 (v5.5 已接管本 tick 则让位)
+            let v57_active =
+                v57_apply::iron_tick_and_apply_v57(&mut cmd, player, &helper, local_data, v55_active);
             // v5.4 (参考包 community_taunts): 击杀后社区嘲讽 —— 必须排在所有机动/战斗/Layer0/蓄力之后覆写
-            if !v55_active {
+            if !v55_active && !v57_active {
                 taunt_v54::tick_and_apply(&mut cmd, player, &helper, local_data);
             }
             cmd

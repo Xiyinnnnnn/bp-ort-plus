@@ -17,6 +17,7 @@ use crate::{
 use super::basic_combat::script_aggro_hints;
 use super::grapple_rodeo_v55::{GrappleRodeoCtx, GrappleRodeoPhase};
 use super::hazard_v55::{evaluate_hazard_evasion, HazardEntity, HazardKind};
+use super::titan_own_smoke_guard_v572::is_enemy_electric_smoke;
 use super::wall_parkour_v55::{ParkourContext, WallHit};
 
 fn log_v55(tag: &str, now: f32, f: impl FnOnce()) {
@@ -108,10 +109,23 @@ pub(super) fn iron_tick_and_apply(
                 time_to_detonate: None,
             });
         }
-        // 电烟体积 (gnut sm: token, 无队伍字段 → 一律按敌方最保守处理)
+        // 电烟体积 (gnut sm: token, v5.7.2 起带 team 段) —— 阵营必须比对, 严禁一律当敌方:
+        //   team 读不到(0) 且在「自己放烟 2.5s 内 + 320u 内」→ 按己方烟处理 (README v5.7.2 第 1 条)
         let mut smoke_near = false;
-        for (x, y, z) in hints.smokes.iter() {
+        for (x, y, z, st) in hints.smokes.iter() {
             let sp = Vector3::new(*x, *y, *z);
+            let dxy = ((origin.x - sp.x).powi(2) + (origin.y - sp.y).powi(2)).sqrt();
+            let smoke_team = if *st == 0 { None } else { Some(*st) };
+            let is_enemy_smoke = is_enemy_electric_smoke(
+                team,
+                smoke_team,
+                dxy,
+                now,
+                local_data.v57_own_smoke_t,
+            );
+            if !is_enemy_smoke {
+                continue; // 己方/自己的烟 → 不当威胁 (不然骑乘时会被自己队友的烟逼下车)
+            }
             if distance3(origin, sp) < 260.0 {
                 smoke_near = true;
             }

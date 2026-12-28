@@ -282,6 +282,21 @@ pub(super) struct BotData {
     v55_grapple: crate::bots::cmds::grapple_rodeo_v55::GrappleRodeoState,
     v55_parkour: crate::bots::cmds::wall_parkour_v55::WallParkourState,
     v56_ns_repo: crate::bots::cmds::northstar_repo_v56::NorthstarRepoState,
+    // ---- v5.7 完整合并包 (参考包 bp_ort_v5.7_complete_2026-12-27, 含 v5.7.1 泰坦蹲射) ----
+    v57_anti_titan: crate::bots::cmds::pilot_anti_titan_v57::AntiTitanState,
+    v57_frag: crate::bots::cmds::pilot_frag_cook_v57::FragCookState,
+    v57_slidehop: crate::bots::cmds::pilot_move_tact_v57::SlideHopState,
+    v57_last_t: f32,
+    /// basic_combat 存的「本 tick 目标快照」: 位置 / 有没有目标 / 是泰坦吗 / 有视线吗
+    v57_tgt: Vector3,
+    v57_tgt_valid: bool,
+    v57_tgt_is_titan: bool,
+    v57_tgt_visible: bool,
+    /// 读盾近似: 「在开火却打不掉血」起始时间 + 最近一次开火时间
+    v57_block_since: f32,
+    v57_last_fire_t: f32,
+    /// v5.7.2: 泰坦自己放电子烟的时刻 (留烟反骑乘 / 烟雾阵营缺失时的兜底)
+    v57_own_smoke_t: f32,
 }
 
 #[derive(Debug)]
