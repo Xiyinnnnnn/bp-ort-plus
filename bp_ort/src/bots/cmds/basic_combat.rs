@@ -451,6 +451,8 @@ pub(crate) fn basic_combat(
             .and_then(|ent| get_weaponx_name(ent, helper.sv_funcs))
         {
             local_data.weapon_class = classify_weapon(&name);
+            // v6.3: 弹道武器初速 (u/s); 0 = 即时命中
+            local_data.v63_proj_speed = super::v63_apply::projectile_speed_of(&name);
         }
         local_data.weapon_check = helper.globals.curTime;
     }
@@ -679,12 +681,14 @@ pub(crate) fn basic_combat(
             }
         }
 
-        if is_titan && !local_data.titan_target_ok {
-            cmd.move_ = Vector3::ZERO;
-            cmd.buttons &=
-                !(Action::Forward as u32 | Action::Back as u32 | Action::Walk as u32);
-        }
+        // v6.3 卡点2 清理 (参考包 bp_ort_v6.3_final_handoff README 第一节):
+        //   原来这里 `if is_titan && !local_data.titan_target_ok { cmd.move_ = Vector3::ZERO }`
+        //   现在删除 —— 目标进小房间/跳高时不再清零走位。
+        //   注: 泰坦在 basic_combat 开头就 return titan_combat (本文件下面这些泰坦分支是死代码),
+        //   真正生效的等价逻辑在 titan_combat.rs `if !local_data.titan_target_ok` 块:
+        //   v4.5.2「门外 380~650u 横移 + 朝门口压制」, 本来就不清零, 与 v6.3 口径一致。
 
+        // v6.3 卡点1 微改: 射程带内不再停脚 (原来 else 分支 cmd.move_ = ZERO)
         // Titan range control: brawlers close the gap, long-range chassis
         // hold their preferred distance and backpedal when a target gets too
         // close. Pilots keep the original straightforward push behavior.
@@ -700,7 +704,12 @@ pub(crate) fn basic_combat(
                 cmd.buttons |= Action::Back as u32 | Action::Speed as u32;
                 cmd.buttons &= !(Action::Forward as u32 | Action::Walk as u32);
             } else {
-                cmd.move_ = Vector3::ZERO;
+                // v6.3: 射程带内保持横移压迫 (不再 ZERO 站桩); 显式停脚只走 BodyIntent.explicit_stop 四个特例
+                cmd.move_ = Vector3::new(
+                    0.,
+                    if local_data.titan_move_dir >= 0. { 0.85 } else { -0.85 },
+                    0.,
+                );
                 cmd.buttons &=
                     !(Action::Forward as u32 | Action::Back as u32 | Action::Walk as u32);
             }
@@ -710,6 +719,7 @@ pub(crate) fn basic_combat(
             // v2 拟人化瞄准管线: 反应延迟 + 低频手抖 + 二阶弹簧阻尼 + 角速度上限
             let mut sv = Vector3::ZERO;
             let t_spd = get_velocity_length(helper, target_player, &mut sv);
+            local_data.v63_tgt_vel = sv; // v6.3: 弹道提前量 / 抛物线雷提前量用
             let t_air = unsafe {
                 (helper.sv_funcs.is_on_ground)(nudge_type::<&CBaseEntity>(target_player)) == 0
             };
@@ -1404,7 +1414,14 @@ pub(super) fn human_aim(
     // v4.7.1 (参考包): 高速空中目标 (速度 > 450u/s 且在空中) → 跟踪增益打折 + 确认延迟加长
     let fast_air = target_airborne && target_spd > 450.;
 
-    let exact = look_at(origin, target);
+    // v6.3 弹道提前量 (参考包 preaim_precision_and_sniper_v6.3):
+    //   只有确实有飞行时间的枪 (v63_proj_speed > 0) 才把瞄准点前移, 其余照旧打目标点
+    let aim_point = if is_titan {
+        target
+    } else {
+        super::v63_apply::lead_aim_point(local_data, local_data.weapon_class, origin, target)
+    };
+    let exact = look_at(origin, aim_point);
 
     if local_data.aim_target_idx != target_idx {
         local_data.aim_target_idx = target_idx;
@@ -1593,6 +1610,12 @@ pub(super) fn human_aim(
     let remain_true = ((raw_desired.x - local_data.aim_cur.x).powi(2)
         + wrap_yaw_delta(raw_desired.y - local_data.aim_cur.y).powi(2))
     .sqrt();
+    // v6.3 预瞄收口: 撞进预瞄线 (<=16°) 收紧开火锥角; 狙击/DMR 另给严格开枪门控角
+    let v63_preaim: (f32, f32) = if is_titan {
+        (1.0, f32::MAX)
+    } else {
+        super::v63_apply::preaim_precision(local_data, wc, remain_true)
+    };
     let cone: f32 = if is_titan {
         // v4.22 (参考包 v4.9.1): 压制态把开火锥角放宽 (legion 8.5 / 其他 6.5, 压制 +1.2 ≥7.5)
         // v5.3 (参考包 legion_aim v5.1): 军团改吃动态锥角 3.6~4.6 (titan_aim_cone, 0=用默认 8.5)
@@ -1621,7 +1644,8 @@ pub(super) fn human_aim(
             5 => 3.5,
             _ => 4.5,
         };
-        base_cone * p.pilot_fire_cone_scale
+        // v6.3: 再乘预瞄收口缩放 (预瞄到位 0.50~0.64 / 大角度被偷 1.0 保持拟人散射)
+        base_cone * p.pilot_fire_cone_scale * v63_preaim.0
     };
 
     // v4.7.1 视觉死角门控: 目标不在正面 ±55°(水平)/±42°(垂直) 内不开火 (受击反打除外)
@@ -1640,7 +1664,8 @@ pub(super) fn human_aim(
 
     (
         local_data.aim_cur,
-        remain_true <= cone && (in_fov || react_boost || blind_ok),
+        // v6.3: 狙击/DMR 用严格门控角 (min(锥角, 1.8/2.6°)), 其余枪仍走锥角
+        remain_true <= cone.min(v63_preaim.1) && (in_fov || react_boost || blind_ok),
     )
 }
 

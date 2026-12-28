@@ -69,6 +69,21 @@ mod scoped_cover_discipline_v6_2;
 #[path = "bots/cmds/pilot_air_bias_and_anti_clump_v6.2.rs"]
 mod pilot_air_bias_and_anti_clump_v6_2;
 
+// v6.3 底层 3 点微改 + 高速路线选择 + 边跑边打底线 + 真抛物线雷 + 预瞄狙击收口
+// 参考包 bp_ort_v6.3_final_handoff_2026-12-28；参考模块本体 0 改动 (文件名带点 → #[path])
+#[allow(dead_code)]
+#[path = "bots/cmds/fast_route_selector_v6.3.rs"]
+mod fast_route_selector_v6_3;
+#[allow(dead_code)]
+#[path = "bots/cmds/run_and_gun_enforcer_v6.3.rs"]
+mod run_and_gun_enforcer_v6_3;
+#[allow(dead_code)]
+#[path = "bots/cmds/frag_ballistics_airburst_v6.3.rs"]
+mod frag_ballistics_airburst_v6_3;
+#[allow(dead_code)]
+#[path = "bots/cmds/preaim_precision_and_sniper_v6.3.rs"]
+mod preaim_precision_and_sniper_v6_3;
+
 pub struct HooksPlugin {
     pub bots: Bots,
     pub disguise: Disguise,

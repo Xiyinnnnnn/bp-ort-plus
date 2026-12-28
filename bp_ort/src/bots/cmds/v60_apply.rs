@@ -254,11 +254,13 @@ pub(super) fn pilot_tick_and_apply_v60(
             _ => ([0.0, 0.0], [0.0, 0.0], false),
         }
     };
+    // v6.3: rewritten 提到外层 (路线选择 / 边跑边打底线只在没有后置层覆写时介入)
+    let mut rewritten = false;
     if !had_body {
         // 没 capture 到 (被上游短路的分支): 直接按当前视角反解, 保证不丢走位
         world = local_to_world([cmd.move_.x, cmd.move_.y], cmd.world_view_angles.y);
     } else {
-        let rewritten = (cmd.move_.x - local_ref[0]).abs() > 1e-6
+        rewritten = (cmd.move_.x - local_ref[0]).abs() > 1e-6
             || (cmd.move_.y - local_ref[1]).abs() > 1e-6;
         if rewritten {
             // 后置层 (v55/v57/v58/v59) 自己改了 move_ → 用末尾视角反解 = 放行原值
@@ -276,10 +278,35 @@ pub(super) fn pilot_tick_and_apply_v60(
     let firing = cmd.buttons & Action::Attack as u32 != 0;
     let zooming = cmd.buttons & Action::Zoom as u32 != 0;
 
-    // ---- 开火不锁脚: 开火/开镜且停脚 → 按策略最小移速补横移 ----
+    // ---- v6.3 ① 高速路线选择 (赶路期: 墙跑 > 高点 > 滑铲跳 > 掩体边缘 > 平地) ----
+    let mut move_scale = 1.0;
+    if !explicit_stop && !rewritten {
+        if let Some((w, jump)) = super::v63_apply::pilot_route_select(
+            cmd, player, helper, local_data, world, firing || zooming,
+        ) {
+            world = w;
+            if jump {
+                cmd.buttons |= Action::Jump as u32;
+            }
+        }
+    }
+
+    // ---- v6.3 ② 边跑边打硬性底线 (开火/跟枪期: 最小移速 + 战斗横移) ----
+    let mut enforced = false;
+    if !explicit_stop && !rewritten {
+        if let Some((w, s)) = super::v63_apply::pilot_run_and_gun(
+            cmd, player, helper, local_data, world, explicit_stop, firing, zooming,
+        ) {
+            world = w;
+            move_scale = s;
+            enforced = true;
+        }
+    }
+
+    // ---- 开火不锁脚 (v6.0 兜底): v6.3 底线没接管时, 开火/开镜且停脚 → 按策略最小移速补横移 ----
     let blen = (world[0] * world[0] + world[1] * world[1]).sqrt();
     let mut injected = false;
-    if !explicit_stop && (firing || zooming) && blen < STOP_EPS {
+    if !enforced && !explicit_stop && (firing || zooming) && blen < STOP_EPS {
         let s = dec.min_move_scale.clamp(INJECT_MIN_SCALE, 1.0);
         // strafe_dir 默认 0.0 → 惰性当 +1 (右)
         let dir = if local_data.strafe_dir >= 0.0 { 1.0 } else { -1.0 };
@@ -301,7 +328,7 @@ pub(super) fn pilot_tick_and_apply_v60(
     };
     let body = BodyIntent {
         world_move_xy: world,
-        move_scale: 1.0,
+        move_scale,
         explicit_stop,
         jump: cmd.buttons & Action::Jump as u32 != 0,
         duck: cmd.buttons & Action::Duck as u32 != 0,
@@ -319,7 +346,7 @@ pub(super) fn pilot_tick_and_apply_v60(
     static SLOT: AtomicI32 = AtomicI32::new(-1000000);
     log_rate(&SLOT, now, || {
         log::info!(
-            "TF2BOT v6.0 run_and_gun: iron w={} dist={:.0} ground={} ads={} hip={} scale={:.2} inject={} stop={} tier={:?}",
+            "TF2BOT v6.0 run_and_gun: iron w={} dist={:.0} ground={} ads={} hip={} scale={:.2} inject={} stop={} tier={:?} v63_enforce={} v63_scale={:.2}",
             if wname.is_empty() { "?" } else { &wname },
             dist,
             on_ground,
@@ -328,7 +355,9 @@ pub(super) fn pilot_tick_and_apply_v60(
             dec.min_move_scale,
             injected,
             explicit_stop,
-            tier()
+            tier(),
+            enforced,
+            move_scale
         );
     });
 }
@@ -379,10 +408,11 @@ pub(super) fn titan_tick_and_apply_v60(
             _ => ([0.0, 0.0], [0.0, 0.0], false),
         }
     };
+    let mut rewritten = false; // v6.3: 提到外层 (见铁驭段同名变量)
     if !had_body {
         world = local_to_world([cmd.move_.x, cmd.move_.y], cmd.world_view_angles.y);
     } else {
-        let rewritten = (cmd.move_.x - local_ref[0]).abs() > 1e-6
+        rewritten = (cmd.move_.x - local_ref[0]).abs() > 1e-6
             || (cmd.move_.y - local_ref[1]).abs() > 1e-6;
         if rewritten {
             world = local_to_world([cmd.move_.x, cmd.move_.y], cmd.world_view_angles.y);
@@ -396,9 +426,23 @@ pub(super) fn titan_tick_and_apply_v60(
 
     let firing = cmd.buttons & Action::Attack as u32 != 0;
     let zooming = cmd.buttons & Action::Zoom as u32 != 0;
+
+    // ---- v6.3 边跑边打硬性底线 (泰坦侧: 最小移速 0.90 + 战斗横移) ----
+    let mut move_scale_t = 1.0;
+    let mut enforced_t = false;
+    if !explicit_stop && !rewritten {
+        if let Some((w, s)) = super::v63_apply::titan_run_and_gun(
+            cmd, player, helper, local_data, world, explicit_stop, firing, zooming,
+        ) {
+            world = w;
+            move_scale_t = s;
+            enforced_t = true;
+        }
+    }
+
     let blen = (world[0] * world[0] + world[1] * world[1]).sqrt();
     let mut injected = false;
-    if !explicit_stop && (firing || zooming) && blen < STOP_EPS {
+    if !enforced_t && !explicit_stop && (firing || zooming) && blen < STOP_EPS {
         // 泰坦开火不锁脚: 按 titan_move_dir 交替横移
         let s = dec.min_move_scale.clamp(INJECT_MIN_SCALE, 1.0);
         let dir = if local_data.titan_move_dir >= 0.0 { 1.0 } else { -1.0 };
@@ -417,7 +461,7 @@ pub(super) fn titan_tick_and_apply_v60(
     };
     let body = BodyIntent {
         world_move_xy: world,
-        move_scale: 1.0,
+        move_scale: move_scale_t,
         explicit_stop,
         jump: cmd.buttons & Action::Jump as u32 != 0,
         duck: cmd.buttons & Action::Duck as u32 != 0,
@@ -435,7 +479,7 @@ pub(super) fn titan_tick_and_apply_v60(
     static SLOT_T: AtomicI32 = AtomicI32::new(-1000000);
     log_rate(&SLOT_T, now, || {
         log::info!(
-            "TF2BOT v6.0 run_and_gun: titan cls={:?} dist={:.0} ads={} hip={} scale={:.2} inject={} stop={} tier={:?}",
+            "TF2BOT v6.0 run_and_gun: titan cls={:?} dist={:.0} ads={} hip={} scale={:.2} inject={} stop={} tier={:?} v63_enforce={} v63_scale={:.2}",
             own_cls,
             dist,
             out.zoom,
@@ -443,7 +487,9 @@ pub(super) fn titan_tick_and_apply_v60(
             dec.min_move_scale,
             injected,
             explicit_stop,
-            tier()
+            tier(),
+            enforced_t,
+            move_scale_t
         );
     });
 }

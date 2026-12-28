@@ -51,6 +51,7 @@ pub(super) mod v59_apply;
 // 三个参考模块本体 0 改动, 在 lib.rs 用 #[path] 声明为 crate 级模块
 pub(super) mod v60_apply;
 pub(super) mod v62_apply;
+pub(super) mod v63_apply;
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);

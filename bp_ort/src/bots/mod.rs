@@ -306,6 +306,22 @@ pub(super) struct BotData {
     v62_over_t: f32,
     v62_over_dir_y: f32,
     v62_over_dir_p: f32,
+    // ---- v6.3 底层 3 点微改 + 跑打/弹道/预瞄 (参考包 bp_ort_v6.3_final_handoff_2026-12-28) ----
+    /// 目标速度 (世界向量, basic_combat 取目标速度时顺手存, v6.3 提前量用)
+    v63_tgt_vel: Vector3,
+    /// 弹道武器初速 u/s (0 = 即时命中); 只给确实有飞行时间的枪填
+    v63_proj_speed: f32,
+    /// 高速路线选择: 上次重算时刻 / 相对导航方向的偏转角 (度) / 选的路线种类 / 要不要起跳
+    v63_route_t: f32,
+    v63_route_dyaw: f32,
+    v63_route_kind: u8,
+    v63_route_jump: bool,
+    /// 路线起跳冷却 (别每 tick 蹦)
+    v63_jump_next: f32,
+    /// 路线偏转上次换线时刻 (滞回, 防每 0.5s 左右横跳)
+    v63_route_chg_t: f32,
+    /// 捏雷: 上次 v6.3 抛物线解日志时刻
+    v63_frag_log_t: f32,
 }
 
 #[derive(Debug)]

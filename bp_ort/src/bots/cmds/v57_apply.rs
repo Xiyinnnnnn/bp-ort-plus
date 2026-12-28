@@ -309,10 +309,43 @@ pub(super) fn iron_tick_and_apply_v57(
             // 让位 basic_combat 自带榴弹弹道块 (否则两边抢 OffHand0)
             local_data.grenade_hold_until = 0.0;
             local_data.ordnance_next = now + 0.25;
-            if let Some(aim) = fout.aim_pos {
-                let a = look_at(origin, Vector3::new(aim[0], aim[1], aim[2]));
-                cmd.world_view_angles = a;
-                cmd.camera_angles = a;
+            // v6.3 真抛物线弹道 (参考包 frag_ballistics_airburst_v6.3):
+            //   Source 约定 pitch 负值 = 抬头抛射; 含 0.72 移动提前量 + >=240u 安全距离 + 空爆捏雷时长
+            //   解不出 (头顶没净空 / 距离越界 / 无解) 才回退 v5.7 的朴素抬升
+            let mut v63_applied = false;
+            if tgt_valid {
+                let tv = local_data.v63_tgt_vel;
+                if let Some(sol) = crate::bots::cmds::v63_apply::frag_solution(
+                    helper,
+                    player,
+                    origin,
+                    [tpos.x, tpos.y, tpos.z],
+                    [tv.x, tv.y, tv.z],
+                ) {
+                    cmd.world_view_angles =
+                        Vector3::new(sol.launch_pitch_deg, sol.launch_yaw_deg, 0.);
+                    cmd.camera_angles = cmd.world_view_angles;
+                    local_data.v57_frag.planned_cook_sec = sol.cook_sec;
+                    v63_applied = true;
+                    if now - local_data.v63_frag_log_t >= 1.0 {
+                        local_data.v63_frag_log_t = now;
+                        log::info!(
+                            "TF2BOT v6.3 frag: pitch={:.1} yaw={:.1} cook={:.2} fly={:.2} dist={:.0}",
+                            sol.launch_pitch_deg,
+                            sol.launch_yaw_deg,
+                            sol.cook_sec,
+                            sol.flight_time_sec,
+                            distance3(origin, tpos)
+                        );
+                    }
+                }
+            }
+            if !v63_applied {
+                if let Some(aim) = fout.aim_pos {
+                    let a = look_at(origin, Vector3::new(aim[0], aim[1], aim[2]));
+                    cmd.world_view_angles = a;
+                    cmd.camera_angles = a;
+                }
             }
             if fout.hold_cook_button {
                 cmd.buttons |= Action::OffHand0 as u32;
