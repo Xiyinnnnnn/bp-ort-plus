@@ -1475,7 +1475,7 @@ void function TF2BOT_OfflineRefreshAggroHints()
 				vector hv = Vector( 0, 0, 0 )
 				try { hv = hze.GetVelocity() } catch ( e ) {}
 				int hteam = 0
-				try { hteam = hze.GetTeam() } catch ( e ) {}
+				try { hteam = hze.GetTeam() } catch ( e2 ) {}
 				s += "hz:" + ( hi + 1 ) + ":" + int( ho.x ) + ":" + int( ho.y ) + ":" + int( ho.z ) + ":" + int( hv.x ) + ":" + int( hv.y ) + ":" + int( hv.z ) + ":" + hteam + ";"
 			}
 		}
