@@ -1,5 +1,5 @@
 // bp-ort v5.9 + v5.9.1 听声辨位与受击反击接线层
-// 参考包 /var/home/xiyin/Desktop/bp_ort_v5.9_audio_hit_react_complete_2026-12-28.zip
+// 参考包 bp_ort_v5.9_audio_hit_react_complete_2026-12-28.zip
 //
 // 参考模块本体 0 改动 (lib.rs 用 #[path] 声明成合法模块名):
 //   audio_awareness_v5.9.rs            AudioAwareness / SoundKind / SoundEvent / query_preaim

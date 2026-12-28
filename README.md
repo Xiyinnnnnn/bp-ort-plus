@@ -39,7 +39,10 @@ Titanfall 2 / Northstar 拟人化 Bot 增强分支，底为 [catornot/bp-ort](ht
 | 铁驭掩体 | 压上 / 缩掩体 / 绕柱 / 门框探头状态机 | `basic_combat.rs`（`cover_mode` 1~3） |
 | 铁驭偷枪 | 开放窗口短点射 → 蹲回窗台；换窗节奏 | `basic_combat.rs`（`at_open_window`、`window_phase`） |
 | 铁驭反泰坦 | 6 态：走位(掩体/死角) / 屋顶垂射 / 偷电池 / 撤离 / 队友顶前输出 / 安全补一枪(1.6s CD) | `eval_pilot_anti_titan`，正面锥 `cos>0.78 ≈ ±38°` |
-| 铁驭反应 | 受击急转 0.16~0.28s；听枪声辨位（慢于受击、带概率与冷却） | `update_damage_react`、`basic_combat.rs` 听声状态机 |
+| 铁驭反应 | 受击急转 0.16~0.28s；听枪声辨位（旧版：带概率与 1.2~2.6s 冷却，v5.9 起被更灵敏的听声预瞄接管） | `update_damage_react`、`basic_combat.rs` 听声状态机 |
+| 听声辨位 v5.9 | 无透视声源感知：可听半径 420~1450（消音 ×0.45）+ 延迟 0.16~0.30s + 方向误差 ±7°~±16°；铁驭无视野时朝声源提前架枪（缓入缓出，瞥完写回 `aim_cur` 不弹回）；泰坦听声防偷背（抓钩/喷气/拔电池） | `audio_awareness_v5.9.rs`、`v59_apply.rs::iron_preaim_tick` |
+| 受击反击 v5.9 | 铁驭：受击扭身横移 / 首 0.14s 起跳破坏准星 / 0.18~0.42s 蹲抖 / 残血撤掩体 + 交战术技能；泰坦：高爆发开盾（`OffHand1`）、横冲（`Dodge`）、被骑乘交烟、背后 240u 拍击、转身限速 185~265°/s | `hit_react_evade_v5.9.rs`、`titan_audio_and_hit_react_v5.9.1.rs` |
+| 战报感知 v5.8 | kill feed 驱动全局仇恨：捞薯条（bounty）/ 90s 复仇 / 队友集火助攻加分（+26/+20/+16）；连死换线学习（risk≥1.65 绕主路）；泰坦侧加 `is_at_or_rodeo` 护栏（远处普通铁驭清零加分） | `killfeed_v58.rs`、`aggro_lane_v58.rs`、`v58_apply.rs`、`titan_killfeed_adapter_v581.rs` |
 | 铁驭投掷 | 榴弹抛物线解算 + 速度提前量 + 140u 防自爆净空 + 温雷 | `solve_grenade_ballistics` |
 | 瞄准 | FOV 门控 铁驭 ±55°/±42°、泰坦 ±80°/±55°；单帧角速度钳位 260 / 380（受击）/ 320°/s；确认延迟 0.30 / 0.10~0.14s | `human_aim`、`titan_optics` |
 | 瞄准点 | 射线起点=泰坦眼位 +120u；质心 泰坦 +95u、铁驭 +36u | `titan_v52.rs` |
@@ -69,6 +72,9 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 
 | 版本 | 主要内容 |
 |---|---|
+| v5.9 | 听声辨位与受击反击：`audio_awareness`（半径/延迟/误差全按参考参数）+ `hit_react_evade`（铁驭受击扭身/跳蹲/残血撤）+ `titan_audio_and_hit_react`（泰坦听声防偷背/开盾/横冲/交烟）；铁驭听声预瞄接管旧版 v5.1.1（更灵敏）；声音事件用物理代理喂入（开火 `m_lastFiredTime` / 喷气 / 泰坦重步 / 电烟 / 骑乘） |
+| v5.8.1 | 泰坦轻量接入战报系统：远端普通铁驭清零战报加分（护栏）；泰坦也吃换线偏航（`pick_titan_safe_lane`，risk≥1.9） |
+| v5.8 | 战报感知与全局仇恨脑：gnut `kf:` token（`AddCallback_OnPlayerKilled`）→ 团队 tracker；目标倾斜 +26 制裁 / +20 复仇 / +16 集火；连死换线偏航；顺带修 gnut `hz:` 段 catch 变量重名（曾导致 SERVER 脚本编译失败被踢回主菜单） |
 | v5.7.3 | 泰坦侧接 v5.5 雷烟规避：`hazard` 构造抽成 `collect_enemy_hazards`（铁驭 / 泰坦共用），`v57_apply` 更名段 1a 触发停火+放蹲+逃跑+Dodge；蹲射打断加 `!hazards.is_empty()` |
 | v5.7.2 | 泰坦自有电子烟阵营校验 + 留烟反骑乘（`is_enemy_electric_smoke`）；铁驭侧 hazard 不再硬编码 `is_enemy:true` |
 | v5.7.1 | 泰坦矮门蹲射 + 安全起身（浪人 / 突脸烈焰 / 贴脸 <360u 禁用） |
@@ -79,7 +85,10 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 | v5.3.2 | 泰坦墙角脱困：4 向墙距 + V 型墙角口袋 + 门口拉扯 |
 | v5.3.1 | 首个公开版：相对上游的隐私清理、个人路径改相对 + `TF2BOT_MOBILITY_DIR`、ConVar 默认值修复 |
 
-判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 `（900ms 限频，写入 `R2Northstar/logs/nslog*.txt`）。
+判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 ` / `TF2BOT v5.8 ` / `TF2BOT v5.8.1 ` / `TF2BOT v5.9 `（900ms~1s 限频，写入 `R2Northstar/logs/nslog*.txt`）。
+
+- v5.8 / v5.8.1：`kf: n= seq= bounty=`、`aggro: pilot|titan bot= tgt= bonus= flags=`、`lane: bot= cur= risk= -> best=`、`titan_lane: bot= cur= risk= -> best=`
+- v5.9：`iron_hit: evade= retreat= jump= crouch= tact= preaim= vis= yaw=`、`titan_react: preaim= shield= dash= smoke= melee= rear= behind= yaw=`
 
 ## 真人 MVP 探针
 
