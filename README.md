@@ -63,6 +63,7 @@ Titanfall 2 / Northstar 拟人化 Bot 增强分支，底为 [catornot/bp-ort](ht
 | 泰坦 v5.7.1 | 矮门蹲射（脚下 +120 / +82 双射线判矮门）+ 安全起身 | `titan_crouch_peek_v571.rs` |
 | 泰坦 v5.7.2 | 自有电子烟：gnut `sm:` 带 team → 阵营校验；自己放烟 + 正被骑乘 → 原地稳蹲、不被骑乘/无集火则恢复机动 | `titan_own_smoke_guard_v572.rs` |
 | 铁驭 v5.7 | 反泰坦露头-开炮-缩回节奏 + 火焰星糊驾驶舱；捏雷空爆（3.5s 引信 - 飞行 - 0.18s）；滑铲跳保速 / 空中变向 / 战术技能真时机 | `pilot_anti_titan_v57.rs`、`pilot_frag_cook_v57.rs`、`pilot_move_tact_v57.rs` |
+| 铁驭机动 v6.11 | 兔子跳「高速维持」：≥430u/s（≈40km/h）时着地当帧连跳（按住 Jump）+ 首帧补蹲 + 冲刺常按，地面摩擦零损失；空中纯侧移（wishdir 垂直于速度）+ 视角按 360/speed 缓转（≥880 收力）；失速<400 探侧墙 → 蹭墙跑救速；空中贴墙每 0.30s 蹬墙换侧叠速；钩爪三式（极限跳/过墙角 90°/蜘蛛侠快发快断）；激素拳皇、隐身仅不可见时开+绕后捏雷、捏雷加速 | `basic_combat.rs::mobility_tick` |
 | 泰坦 v5.7.3 | 泰坦侧也吃雷烟规避（`collect_enemy_hazards` 铁驭/泰坦共用；停火/停技能/放蹲 + 逃跑向量 + Dodge 门控） | `v57_apply.rs`（1a 段） |
 | 泰坦拟人 v5.3.5 | 卡视野拉扯 / 北极星满蓄力 / 被偷电池下机捡回；墙角脱困（v5.3.2） | `titan_v53.rs`、`titan_combat.rs` |
 | 双通道 v6.0 | Body（世界移动方向）与 Eyes（准星/开火）解耦，tick 末尾按最终视角统一投影（后置层改视角不再带偏脚步）；开火/开镜不锁脚（按武器策略补最小横移）；强腰射枪近中距/空中抑制 ADS | `dual_channel_mixer_v6.0.rs`、`weapon_mobility_policy_v6.0.rs`、`v60_apply.rs` |
@@ -78,6 +79,8 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 
 | 版本 | 主要内容 |
 |---|---|
+| v6.11 | 机动重做 + 钩爪三式 + 战术技能：兔子跳高速维持（着地当帧连跳/纯侧移/880 收力）、失速蹭墙救速、连续蹭墙跳（0.30s 蹬墙叠速）、空中漂移门槛 150；钩爪 极限跳（最大射程 + 抓前起跳）/ 过墙角（蹭墙 + 硬拧 90°）/ 蜘蛛侠（快发快断卡冷却），冷却拆成独立 `grapple_next`（0.28s / 0.05s）；激素拳皇（不开枪抢身位 + 210u 出拳 0.55s）、隐身仅在敌人不可见时开、捏雷加速（frag boost）；机动表 J/S/H 与钩爪锚点全部由地图几何重烘（23 图） |
+| v6.3 | 底层 3 点微改 + 高速路线选择 / 边跑边打底线 / 真抛物线雷（Source pitch 负值=抬头、0.72 提前量、空爆捏雷）/ 预瞄狙击收口 |
 | v6.2 | 去挂感瞄准 + 赶路胸口水平预瞄 + 长枪掩体纪律 + 飞天防空防扎堆：`aim_de_robot_and_preaim`（SweatyAce 的铁驭瞄准数值被熟练老鸟档顶掉；预瞄到位反应 0.085s；首甩过冲回稳）+ `scoped_cover_discipline`（长枪回掩体/切副武器/禁前压）+ `pilot_air_bias_and_anti_clump`（找墙起跳、平地链滑铲跳、友军斥力、抬头防空）；接线层 `v62_apply.rs`，铁驭在 v5.9 之后 / v6.0 之前跑，v5.5/v5.7 接管或 v5.9 听声瞥枪接管时让位；泰坦只吃预瞄 |
 | v6.1 | 三档拟人预设 `BotDifficultyTier`（Casual / Veteran / SweatyAce）：反应、跟枪/甩枪、开火锥角、抖步换向、受击闪避跳、残血补刀、泰坦转枪与锥角全部可按档切换；`BPORT_TIER` 环境变量覆盖，默认 `SweatyAce` |
 | v6.0 | 双通道跑打：`dual_channel_mixer_v6.0`（Body 世界方向 + Eyes 准星，tick 末尾统一世界→视角投影）+ `weapon_mobility_policy_v6.0`（腰射跑打 / 短开镜 / 泰坦不锁脚三类策略）；开火/开镜不再停脚；接线层 `v60_apply.rs` |
@@ -94,12 +97,15 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 | v5.3.2 | 泰坦墙角脱困：4 向墙距 + V 型墙角口袋 + 门口拉扯 |
 | v5.3.1 | 首个公开版：相对上游的隐私清理、个人路径改相对 + `TF2BOT_MOBILITY_DIR`、ConVar 默认值修复 |
 
-判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 ` / `TF2BOT v5.8 ` / `TF2BOT v5.8.1 ` / `TF2BOT v5.9 ` / `TF2BOT v6.0 ` / `TF2BOT v6.2 `（900ms~1s 限频，写入 `R2Northstar/logs/nslog*.txt`）。
+判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 ` / `TF2BOT v5.8 ` / `TF2BOT v5.8.1 ` / `TF2BOT v5.9 ` / `TF2BOT v6.0 ` / `TF2BOT v6.2 ` / `TF2BOT v6.3 ` / `TF2BOT v6.9 ` / `TF2BOT v6.11 `（900ms~1s 限频，写入 `R2Northstar/logs/nslog*.txt`）。
 
 - v5.8 / v5.8.1：`kf: n= seq= bounty=`、`aggro: pilot|titan bot= tgt= bonus= flags=`、`lane: bot= cur= risk= -> best=`、`titan_lane: bot= cur= risk= -> best=`
 - v5.9：`iron_hit: evade= retreat= jump= crouch= tact= preaim= vis= yaw=`、`titan_react: preaim= shield= dash= smoke= melee= rear= behind= yaw=`
 - v6.0：`mixer selfcheck: east body south dir -> forward= side= right_positive= tier=`、`run_and_gun: iron w= dist= ground= ads= hip= scale= inject= stop= tier=`、`run_and_gun: titan cls= …`
 - v6.2：`pilot: w= preaim= pitch= longgun= back= sidearm= clump= air_jump= slide= overhead= vis= dist= speed=`、`sidearm_switch: w= dist= hp=`、`titan_preaim: pitch= cue= vis=`
+- v6.3：`frag: pitch= yaw= cook= fly= dist=`（空爆解算，1s 限频）
+- v6.9：`fragboost: spd= hp= yaw=`（捏雷加速）
+- v6.11：`mob: air_ratio X / peak_spd N / grapple_ok A / slide_ok B / zipline_ok C / bhop_ok D / wall_scrape E / wall_kick F`（30s 一条，看 peak_spd 是否站上 550+、wall_kick 是否连涨）
 
 ## 真人 MVP 探针
 
@@ -115,8 +121,8 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 
 | 目录 | 内容 | 格式 |
 |---|---|---|
-| `data/mobility/` | 21 图静态机动表（运行时读） | 60u 量化格：`J kx ky kz` 禁跳 / `S kx ky kz mask` 膝高障碍 / `H kx ky kz dir` 滑铲跳直线段 |
-| `data/anchors/` | 21 图 `grapple_anchors` / `pilot_indoor_anchors` / `titan_flank_routes` + `_report.md` | JSON，由 `patch_gnut_anchors.py` 内联进 gnut |
+| `data/mobility/` | 23 图静态机动表（运行时读，v6.11 由碰撞几何全量重烘） | 60u 量化格：`J kx ky kz` 禁跳 / `S kx ky kz mask` 膝高障碍 / `H kx ky kz dir` 滑铲跳直线段 |
+| `data/anchors/` | 23 图 `grapple_anchors`（v6.11 重烘：露天净空≥400u + 四向无膝挡，k-center 24 点） / `pilot_indoor_anchors` / `titan_flank_routes` + `_report.md` | JSON，由 `patch_gnut_anchors.py` 内联进 gnut |
 | `tools/bake/` | 解包 → 采样 → 烘焙 → 导出 全链路 + 探针 + 仿真 + 分析 | 见 `tools/bake/README.md` |
 
 数据全部由自有工具从地图几何派生，非官方资产。

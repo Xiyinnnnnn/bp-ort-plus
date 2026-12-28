@@ -364,10 +364,24 @@ pub(crate) fn basic_combat(
             }
         }
 
+        // v6.9 隐身绕后: 只在"敌人此刻看不见我 + 敌人在 2400u 内"才开隐身 (以前是无脑按, 白交技能)
+        let cloak_ok = {
+            let seen = matches!(&target, Some((_, true)));
+            let near = target
+                .as_ref()
+                .map(|((p, _), _)| distance(origin, *p) < 2400.)
+                .unwrap_or(false);
+            if !seen && near {
+                local_data.cloak_flank_until = now_ab + 9.0;
+                true
+            } else {
+                false
+            }
+        };
         if now_ab >= local_data.ability_next {
             let ab = match off1.as_str() {
                 "mp_weapon_grenade_sonar" => Action::OffHand1 as u32,
-                "mp_ability_cloak" => Action::OffHand1 as u32,
+                "mp_ability_cloak" if cloak_ok => Action::OffHand1 as u32,
                 "mp_ability_grapple" => 0,
                 "mp_ability_heal" if player.m_iHealth < 50 || want_stim => Action::OffHand1 as u32,
                 "mp_ability_shifter" if player.m_iHealth < 50 => Action::OffHand1 as u32,
@@ -399,6 +413,39 @@ pub(crate) fn basic_combat(
                 local_data.ordnance_next = now_ab + 3.0;
             } else if is_nade {
                 let mut did = false;
+                // v6.9 捏雷加速 (frag boost): 血 60%+ 且已经跑到 320u/s 以上、身边 1200u 内没敌人 →
+                // 往前方地面丢一颗, 引信烧到 0.85s 脱手, 让炸点落在身后把人往前推 (TF2 自爆加速)
+                {
+                    let mut bvv = Vector3::ZERO;
+                    let bvel = get_velocity_vector(helper, player, &mut bvv);
+                    let bsp = (bvel.x * bvel.x + bvel.y * bvel.y).sqrt();
+                    let no_close = target
+                        .as_ref()
+                        .map(|((p, _), _)| distance(origin, *p) > 1200.)
+                        .unwrap_or(true);
+                    if oname == "mp_weapon_frag_grenade"
+                        && bsp > 320.
+                        && player.m_iHealth > 60
+                        && no_close
+                        && now_ab >= local_data.frag_boost_next
+                    {
+                        let yaw = bvel.y.atan2(bvel.x).to_degrees();
+                        let aim = Vector3::new(24.0, yaw, 0.0); // 正值 = 往下看 → 丢到身前地面
+                        cmd.world_view_angles = aim;
+                        cmd.buttons |= Action::OffHand0 as u32;
+                        local_data.grenade_aim = aim;
+                        local_data.grenade_hold_until = now_ab + 0.85;
+                        local_data.ordnance_next = now_ab + 4.0;
+                        local_data.frag_boost_next = now_ab + 8.0;
+                        did = true;
+                        log::info!(
+                            "TF2BOT v6.9 fragboost: spd={:.0} hp={} yaw={:.0}",
+                            bsp,
+                            player.m_iHealth,
+                            yaw
+                        );
+                    }
+                }
                 if let Some(((tpos, tplayer), true)) = &mut target {
                     let tp = *tpos;
                     let mut tvv = Vector3::ZERO;
@@ -1696,15 +1743,28 @@ fn human_combat_move(
         .and_then(|ent| get_weaponx_name(ent, helper.sv_funcs))
         .map(|n| n == "mp_ability_heal")
         .unwrap_or(false);
-    if has_stim && visible {
-        if engage_dist > 300. && engage_dist < 1200. && now >= local_data.ability_next {
+    // v6.9 激素拳皇(强化): 开 Stim 抢身位 → 激素期间冲刺常按、赶路不开枪(保持 430+ 滑铲跳速度)
+    // → 进 210u 立刻出拳(拳速 0.55s), 全程清 Attack 防开火吞拳
+    if has_stim && (visible || engage_dist < 1400.) {
+        if engage_dist > 260. && engage_dist < 1400. && now >= local_data.ability_next {
             cmd.buttons |= Action::OffHand1 as u32;
-            local_data.ability_next = now + 4.5; // v3.8 削弱: 2.5→4.5
+            local_data.ability_next = now + 3.2;
+            local_data.stim_rush_until = now + 5.0;
         }
-        if engage_dist <= 170. && now >= local_data.melee_next {
+        if now < local_data.stim_rush_until {
+            cmd.buttons |= Action::Speed as u32;
+            if engage_dist > 210. {
+                cmd.buttons &= !(Action::Attack as u32);
+                cmd.move_.x = cmd.move_.x.max(0.85);
+            } else if now >= local_data.melee_next {
+                cmd.buttons |= Action::Melee as u32;
+                cmd.buttons &= !(Action::Attack as u32);
+                local_data.melee_next = now + 0.55;
+            }
+        } else if engage_dist <= 170. && now >= local_data.melee_next {
             cmd.buttons |= Action::Melee as u32;
             cmd.buttons &= !(Action::Attack as u32);
-            local_data.melee_next = now + 0.9; // v3.8 削弱: 0.45→0.9
+            local_data.melee_next = now + 0.9;
         }
     }
 
@@ -2526,13 +2586,15 @@ fn mob_sample(local_data: &mut BotData, now: f32, airborne: bool, speed: f32) {
             0.
         };
         log::info!(
-            "TF2BOT mob: air_ratio {:.2} / peak_spd {:.0} / grapple_ok {} / slide_ok {} / zipline_ok {} / bhop_ok {}",
+            "TF2BOT mob: air_ratio {:.2} / peak_spd {:.0} / grapple_ok {} / slide_ok {} / zipline_ok {} / bhop_ok {} / wall_scrape {} / wall_kick {}",
             air_ratio,
             g.peak,
             local_data.mob_grapple_ok,
             local_data.mob_slide_ok,
             local_data.mob_zipline_ok,
-            local_data.mob_bhop_ok
+            local_data.mob_bhop_ok,
+            local_data.mob_wall_scrape,
+            local_data.mob_wall_kick
         );
         if g.samples > 20000 {
             g.samples = 0;
@@ -2696,29 +2758,101 @@ pub(super) fn mobility_tick(
         return;
     }
 
-    // 1) 抬头找 450~1150u 的高点钩爪锚点: 先查预烘焙锚点, 再回退仰角 trace 探测
-    if dist_to_goal > 650. && now >= local_data.ability_next && now >= local_data.grapple_release_at {
+    // ---- v6.5 钩爪三式: 极限跳(速度触发脱钩) / 过墙角(侧向锚点甩弧) / 蜘蛛侠(拉高到顶点) ----
+    // 冷却用独立 grapple_next (不再和 ability_next/3.2s 空等绑一起): 松手 0.28s 就能再甩
+    if now < local_data.grapple_release_at {
+        let pull_t = now - local_data.grapple_hold_start;
+        let mode = local_data.grapple_mode;
+        let release = match mode {
+            1 => speed_xy >= 820. || pull_t > 0.55,                     // 极限跳: 顶到仿真上限(890)前就放
+            // 过墙角(蹭墙跑): 强制把速度方向撸到 ~90° 回去 —— 转到 85° 或已经指向目标或超时就脱钩
+            2 => {
+                let cur_yaw = vel.y.atan2(vel.x).to_degrees();
+                let turned = wrap_yaw_delta(cur_yaw - local_data.grapple_start_yaw).abs();
+                let goal_yaw = (goal_pos.y - origin.y).atan2(goal_pos.x - origin.x).to_degrees();
+                let to_goal = wrap_yaw_delta(goal_yaw - cur_yaw).abs();
+                (pull_t > 0.18 && turned >= 85.) || (pull_t > 0.18 && to_goal <= 18.) || pull_t > 0.60
+            }
+            // 蜘蛛侠: 快发快断 —— 每段只 0.07~0.13s 就松手, 松手瞬间冷却就开始走
+            3 => pull_t > 0.07 + ((local_data.mob_grapple_ok % 3) as f32) * 0.03,
+            _ => pull_t > 0.42,
+        };
+        if !release {
+            if mode == 2 {
+                // 过墙角 = 蹭墙跑: 侧移贴着墙角那侧蹭过去, 同时视角朝目标方向硬拧(≈120°/s),
+                // 拉拽力 + 蹭墙侧移合起来把速度方向撸到 90° 回去
+                let goal_yaw = (goal_pos.y - origin.y).atan2(goal_pos.x - origin.x).to_degrees();
+                let d = wrap_yaw_delta(goal_yaw - cmd.world_view_angles.y);
+                cmd.world_view_angles.y = wrap_yaw_delta(cmd.world_view_angles.y + d.clamp(-2.0, 2.0));
+                cmd.move_ = Vector3::new(0.25, local_data.grapple_side, 0.);
+                cmd.buttons |= Action::Forward as u32 | Action::Speed as u32;
+            } else {
+                cmd.move_ = Vector3::new(1., 0., 0.);
+                cmd.buttons |= Action::Forward as u32;
+                // 蜘蛛侠/极限跳: 拉的时候补一脚跳, 别踩地吃摩擦, 高度才堆得起来
+                cmd.buttons |= Action::Jump as u32;
+                cmd.move_.z = 1.0;
+            }
+            return;
+        }
+        local_data.grapple_release_at = 0.;
+        // 蜘蛛侠: 断手 50ms 后立刻再发 (卡那一瞬间的冷却); 其它模式 0.28s
+        local_data.grapple_next = now + if mode == 3 { 0.05 } else { 0.28 };
+        local_data.grapple_mode = 0;
+    }
+    // 发射: 三种模式用不同锚点打分
+    if dist_to_goal > 600. && now >= local_data.grapple_next {
         if let Some(name) = lookup_ent(player.m_inventory.offhandWeapons[1], helper.sv_funcs)
             .and_then(|ent| get_weaponx_name(ent, helper.sv_funcs))
         {
             if name == "mp_ability_grapple" {
-                let mut hit_opt: Option<Vector3> = None;
-                // (a) 预烘焙锚点 (map_routes_<map>.json)
                 let hpk = script_aggro_hints(now);
-                let mut best_d = f32::MAX;
+                let (goal_frac, _) = view_rate(
+                    helper,
+                    origin + Vector3::new(0., 0., 45.),
+                    goal_pos + Vector3::new(0., 0., 45.),
+                    player,
+                    false,
+                );
+                let gdir = normalize_xy(Vector3::new(goal_pos.x - origin.x, goal_pos.y - origin.y, 0.));
+                let mut best: Option<(Vector3, u8, f32)> = None;
                 for (ax, ay, az) in hpk.anchors.iter() {
                     let a = Vector3::new(*ax, *ay, *az);
                     let d = distance3(origin, a);
-                    if d < 450. || d > 1150. || a.z < origin.z + 120. {
+                    if d < 450. || d > 1150. {
                         continue;
                     }
-                    if d < best_d {
-                        best_d = d;
-                        hit_opt = Some(a);
+                    let adir = normalize_xy(Vector3::new(a.x - origin.x, a.y - origin.y, 0.));
+                    let ahead = adir.x * gdir.x + adir.y * gdir.y;
+                    let lat = (a.x - origin.x) * gdir.y - (a.y - origin.y) * gdir.x;
+                    let mut cand: Option<(u8, f32)> = None;
+                    if goal_pos.z > origin.z + 150. && a.z > origin.z + 250. && d < 1000. {
+                        // 模式 3 蜘蛛侠: 只要"高" —— 越高的锚点每段拉起来的高度越大
+                        cand = Some((3, a.z - origin.z - d * 0.10));
+                    } else if goal_frac < 0.6
+                        && lat.abs() > 200.
+                        && lat.abs() < 700.
+                        && a.z > origin.z + 120.
+                        && ahead > 0.15
+                    {
+                        // 模式 2 过墙角: 直连被挡 → 挑"侧前方 40~80°"、侧偏 200~700u 的锚点,
+                        // 拉过去正好把速度方向撸 90° 拐回目标方向
+                        let ang = ahead.acos().to_degrees();
+                        if ang > 30. && ang < 85. {
+                            cand = Some((2, lat.abs() * 0.5 + ahead * 400. - (ang - 60.).abs() * 6.));
+                        }
+                    } else if a.z > origin.z + 120. && a.z < origin.z + 900. && ahead > 0.1 {
+                        // 模式 1 极限跳: 射程越远越好(钩爪最大射程 ~1150u), 越远拉的速度/高度越大
+                        cand = Some((1, -((d - 1120.).abs()) * 1.0 + ahead * 260. + (a.z - origin.z) * 0.35));
+                    }
+                    if let Some((m, sc)) = cand {
+                        if best.map_or(true, |(_, _, bs)| sc > bs) {
+                            best = Some((a, m, sc));
+                        }
                     }
                 }
-                // (b) 兜底: 目标方向 + 仰角 ~27° 的 trace
-                if hit_opt.is_none() {
+                // 兜底: 没有可用锚点时按目标方向抬 27° 做 trace 找挂点
+                if best.is_none() {
                     let dir = normalize_xy(Vector3::new(goal_pos.x - origin.x, goal_pos.y - origin.y, 0.));
                     let probe_end = Vector3::new(
                         origin.x + dir.x * 900.,
@@ -2733,28 +2867,41 @@ pub(super) fn mobility_tick(
                             origin.z + (probe_end.z - origin.z) * frac,
                         );
                         if hit.z > origin.z + 120. {
-                            hit_opt = Some(hit);
+                            best = Some((hit, 1, 0.));
                         }
                     }
                 }
-                if let Some(hit) = hit_opt {
+                if let Some((hit, mode, _)) = best {
                     let a = look_at(origin, hit);
                     cmd.world_view_angles.x = a.x;
                     cmd.world_view_angles.y = a.y;
                     cmd.buttons |= Action::OffHand1 as u32;
-                    local_data.grapple_release_at = now + 0.42; // v3.9.1: 仿真最优 release 0.42s
-                    local_data.ability_next = now + 3.2;
+                    // 极限跳/蜘蛛侠: 发射当帧就起跳 —— 抓上之前先离地, 拉拽全程不吃地面摩擦,
+                    // 速度和高度都从空中态开始堆 (这是「抓到前跳起」那一下)
+                    if (mode == 1 || mode == 3) && on_ground {
+                        cmd.buttons |= Action::Jump as u32 | Action::Speed as u32;
+                        cmd.move_.z = 1.0;
+                    }
+                    local_data.grapple_hold_start = now;
+                    // 起摆方向(当前速度朝向) 与 墙角侧(锚点在目标方向的左侧还是右侧)
+                    local_data.grapple_start_yaw = if speed_xy > 60. {
+                        vel.y.atan2(vel.x).to_degrees()
+                    } else {
+                        (hit.y - origin.y).atan2(hit.x - origin.x).to_degrees()
+                    };
+                    let glat = (hit.x - origin.x) * gdir.y - (hit.y - origin.y) * gdir.x;
+                    local_data.grapple_side = if glat >= 0. { 1. } else { -1. };
+                    let t = (distance3(origin, hit) / 1800.).clamp(0.25, 0.55);
+                    local_data.grapple_release_at = now + t;
+                    local_data.grapple_mode = mode;
+                    // 蜘蛛侠: 快发快断连环, 冷却只留 50ms; 其它 0.28s (没拉上就重试, 不空等 3.2s)
+                    local_data.grapple_next = now + if mode == 3 { 0.05 } else { 0.28 };
                     local_data.mob_grapple_ok = local_data.mob_grapple_ok.saturating_add(1);
                     cmd.move_ = Vector3::new(1., 0., 0.);
                     return;
                 }
             }
         }
-    }
-    if now < local_data.grapple_release_at {
-        cmd.move_ = Vector3::new(1., 0., 0.);
-        cmd.buttons |= Action::Forward as u32;
-        return;
     }
 
     // v47 台阶小障碍 (静态表 knee 位掩码): 前方膝高被挡 -> 朝畅通轴侧移 + 短跳, 别硬顶卡住
@@ -2807,18 +2954,38 @@ pub(super) fn mobility_tick(
     if on_ground {
         let head = head_blocked(helper, player, origin);
         let in_lane = mob.lane_dir != 255;
-        if (speed_xy > 240. || in_lane) && cmd.move_.x > 0.5 && (align > 0.45 || in_lane) && !head {
-            // v4.7 滑铲跳(slide-hop): 短 Duck 滑 0.10~0.18s 起滑(滑铲初速+低摩擦) -> Jump 接滞空; 不再连蹦
+        // v6.6 兔子跳 = 进高速态后「维持速度」: 40km/h ≈ 437u/s 起步(1u=1inch, 437in/s=11.1m/s)
+        // 维持的关键是「着地当帧就跳」——按住 Jump(TF2 支持长按连跳), 地面摩擦 6.7%/帧 一点吃不到
+        let fast = speed_xy >= 430. || (in_lane && speed_xy >= 340.);
+        let align_ok = align > 0.45 || in_lane || speed_xy > 380.;
+        if fast && align_ok && !head {
+            cmd.buttons |= Action::Jump as u32 | Action::Forward as u32 | Action::Speed as u32;
+            cmd.move_.z = 1.0;
+            cmd.move_.x = 1.0;
             if local_data.slide_until == 0. {
-                local_data.slide_until = now + rng.gen_range(0.10 .. 0.18);
+                // 着地首帧补一记蹲(滑铲), 把任何残余的地面摩擦窗口接管掉
+                cmd.buttons |= Action::Duck as u32;
+                local_data.slide_until = now + 0.05;
+                local_data.mob_slide_ok = local_data.mob_slide_ok.saturating_add(1);
+            } else if now >= local_data.slide_until {
+                local_data.slide_until = 0.;
+            }
+            local_data.last_jump_time = now;
+            local_data.double_jumped = false;
+            local_data.mob_bhop_ok = local_data.mob_bhop_ok.saturating_add(1);
+            local_data.ground_ticks = local_data.ground_ticks.saturating_add(1);
+        } else if (speed_xy > 240. || in_lane) && cmd.move_.x > 0.5 && align_ok && !head {
+            // 低速起步段: 真滑铲(冲刺+蹲 同时按), 地面只留 2~3 帧(0.03~0.05s) 立刻跳
+            if local_data.slide_until == 0. {
+                local_data.slide_until = now + rng.gen_range(0.03 .. 0.055);
             }
             if now < local_data.slide_until {
-                cmd.buttons |= Action::Duck as u32 | Action::Forward as u32;
+                cmd.buttons |= Action::Duck as u32 | Action::Forward as u32 | Action::Speed as u32;
                 cmd.move_.x = 1.0;
                 local_data.mob_slide_ok = local_data.mob_slide_ok.saturating_add(1);
             } else {
                 local_data.slide_until = 0.;
-                cmd.buttons |= Action::Jump as u32 | Action::Forward as u32;
+                cmd.buttons |= Action::Jump as u32 | Action::Forward as u32 | Action::Speed as u32;
                 cmd.move_.z = 1.0;
                 cmd.move_.x = 1.0;
                 local_data.last_jump_time = now;
@@ -2841,6 +3008,48 @@ pub(super) fn mobility_tick(
         local_data.ground_ticks = 0;
         local_data.slide_until = 0.;
 
+        // v6.11 连续蹭墙跳 (wall-kick chain): 空中贴墙跑 → 每 ~0.30s 朝对侧蹬一脚换墙,
+        // TF2 每次 wall-kick 都白送一段速度, 连续蹬=连续叠速度 (比纯地面 bhop 涨得快)
+        if allow_yaw && speed_xy > 260. && !mob.no_jump {
+            let yaw_r = cmd.world_view_angles.y.to_radians();
+            let right = Vector3::new(-yaw_r.sin(), yaw_r.cos(), 0.);
+            let chest = origin + Vector3::new(0., 0., 45.);
+            let probe_len = 95.;
+            let pr = Vector3::new(chest.x + right.x * probe_len, chest.y + right.y * probe_len, chest.z);
+            let pl = Vector3::new(chest.x - right.x * probe_len, chest.y - right.y * probe_len, chest.z);
+            let (fr_r, _) = view_rate(helper, chest, pr, player, false);
+            let (fr_l, _) = view_rate(helper, chest, pl, player, false);
+            let wall_r = fr_r < 0.98;
+            let wall_l = fr_l < 0.98;
+            if wall_r || wall_l {
+                let s = if wall_r && !wall_l {
+                    1.
+                } else if wall_l && !wall_r {
+                    -1.
+                } else if fr_r < fr_l {
+                    1.
+                } else {
+                    -1.
+                };
+                if now >= local_data.wall_kick_next {
+                    // 蹬墙: 朝对侧斜跳换墙 (move.z=1 抬头), 冷却 0.30s → 连着蹬
+                    cmd.move_ = Vector3::new(0.85, -s * 0.9, 1.0);
+                    cmd.buttons |=
+                        Action::Jump as u32 | Action::Speed as u32 | Action::Forward as u32;
+                    local_data.wall_kick_next = now + 0.30;
+                    local_data.wall_chain_until = now + 1.2;
+                    local_data.mob_wall_kick = local_data.mob_wall_kick.saturating_add(1);
+                    local_data.last_jump_time = now;
+                    local_data.double_jumped = true; // 蹬墙那一下别被二段跳逻辑抢
+                } else {
+                    // 贴着墙跑: 侧移进墙 + 前推, 等下一脚蹬
+                    cmd.move_ = Vector3::new(0.90, s, 0.);
+                    cmd.buttons |= Action::Forward as u32 | Action::Speed as u32;
+                }
+                return;
+            }
+        }
+
         // v3.9.2 二段跳: 起跳后 0.22~1.2s 内还没落地且没二段跳 -> 补一次跳, 延长滞空 (跨车/过沟)
         if !local_data.double_jumped
             && speed_xy > 180. // v3.9.4: 慢速/原地不二段跳 (防原地蹦跶)
@@ -2859,24 +3068,72 @@ pub(super) fn mobility_tick(
         // v3.9.1: 只有"自己掌镜"(allow_yaw) 才掰 yaw; 寻路分支里视角归 path_to_target, 抢镜=疯狂抖动
         // v3.9.1 仿真: 空中转视角 40°/s 最优(≈0.7°/tick), 170°/s 会把速度掉光且肉眼像抽搐
         // v4.3 空中转向 (air strafe turn): 仿真 40°/s 最保速(103%) / 60°/s 转 41°·跳 仍 97% → 放到 1.0°/tick 且允许 <60°
-        if allow_yaw && dyaw.abs() < 60. {
-            cmd.world_view_angles.y =
-                wrap_yaw_delta(cmd.world_view_angles.y + dyaw.clamp(-1.0, 1.0));
-        }
-        // v4.7 空中 wishdir: 直行时保留前向分量(air control 30u/s 上限) 维持速度; 要拐弯才纯侧移
-        if allow_yaw && dyaw.abs() < 12. {
-            cmd.move_.x = 0.65;
-            cmd.move_.y = side * 0.35;
+        // v6.5 真 air strafe: Source 的 AirAccelerate 把空中 wishspeed 封顶在 30,
+        // 一旦 v·wishdir 超过 30 就一点加速度都不给 —— 旧版 (0.65,0.35) 的前向分量让点积远超 30,
+        // 所以"滑铲跳"只有姿势没有速度。改成纯侧移(x=0) + 视角按 360/speed 的角速度同向缓转,
+        // 保持 wishdir 始终贴在速度切线上 (对齐 tools/ref 仿真: tangent_strafe 360u/s², 上限 890)。
+        // v6.10 空中漂移加速: 门槛从 300 降到 150 —— 掉速后在空中的每一帧都靠侧移把速度漂回来
+        let bhop_air = allow_yaw && (mob.lane_dir != 255 || speed_xy > 150.);
+        if bhop_air && speed_xy >= 880. {
+            // 到仿真上限(890)后只保方向, 不再侧移加力
+            cmd.move_.x = 1.0;
+            cmd.move_.y = 0.;
             cmd.buttons |= Action::Forward as u32;
-        } else {
+        } else if bhop_air {
             cmd.move_.x = 0.;
             cmd.move_.y = side;
             cmd.buttons &= !(Action::Forward as u32);
+            let deg_per_tick = ((360.0_f32 / speed_xy.max(280.)) * 57.2958 / 60.0).clamp(0.25, 1.4);
+            cmd.world_view_angles.y = wrap_yaw_delta(cmd.world_view_angles.y + side * deg_per_tick);
+        } else {
+            if allow_yaw && dyaw.abs() < 60. {
+                cmd.world_view_angles.y =
+                    wrap_yaw_delta(cmd.world_view_angles.y + dyaw.clamp(-1.0, 1.0));
+            }
+            if allow_yaw && dyaw.abs() < 12. {
+                cmd.move_.x = 0.65;
+                cmd.move_.y = side * 0.35;
+                cmd.buttons |= Action::Forward as u32;
+            } else {
+                cmd.move_.x = 0.;
+                cmd.move_.y = side;
+                cmd.buttons &= !(Action::Forward as u32);
+            }
         }
     }
 
     // v47 禁跳格 (天花板 <110u): 一律不许起跳/二段跳, 高速时改滑铲低轮廓通过 (杜绝卡天花板)
-    if mob.no_jump {
+    // v6.10 失速救速 → 蹭墙跑: 速度掉到 400 以下时, 探侧边 95u 有没有墙;
+    // 有就侧移贴上去 + 起跳进墙上跑 (TF2 墙上跑自带 ~480u/s, 比失速的 300 高一截, 靠它把速度抢回来)
+    if speed_xy < 400. && allow_yaw && !mob.no_jump {
+        let yaw_r = cmd.world_view_angles.y.to_radians();
+        let right = Vector3::new(-yaw_r.sin(), yaw_r.cos(), 0.);
+        let chest = origin + Vector3::new(0., 0., 45.);
+        let probe_len = 95.;
+        let pr = Vector3::new(
+            chest.x + right.x * probe_len,
+            chest.y + right.y * probe_len,
+            chest.z,
+        );
+        let pl = Vector3::new(
+            chest.x - right.x * probe_len,
+            chest.y - right.y * probe_len,
+            chest.z,
+        );
+        let (fr_r, _) = view_rate(helper, chest, pr, player, false);
+        let (fr_l, _) = view_rate(helper, chest, pl, player, false);
+        if fr_r < 0.98 || fr_l < 0.98 {
+            let side_w = if fr_r < fr_l { 1. } else { -1. };
+            cmd.move_.x = 0.85;
+            cmd.move_.y = side_w;
+            cmd.move_.z = 1.0;
+            cmd.buttons |= Action::Forward as u32 | Action::Speed as u32 | Action::Jump as u32;
+            local_data.mob_wall_scrape = local_data.mob_wall_scrape.saturating_add(1);
+        }
+    }
+
+    // v6.5: 禁跳格(天花板<110u) 只在真的抬头被挡时才掐跳 —— 否则兔子跳链一进禁跳格就全断, 速度直接掉光
+    if mob.no_jump && head_blocked(helper, player, origin) {
         cmd.buttons &= !(Action::Jump as u32);
         cmd.move_.z = 0.;
         if on_ground && speed_xy > 180. && cmd.move_.x > 0.5 && !head_blocked(helper, player, origin) {
