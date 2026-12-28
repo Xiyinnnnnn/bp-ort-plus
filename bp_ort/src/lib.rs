@@ -33,6 +33,18 @@ mod scripts;
 mod tickplus;
 mod utils;
 
+// v5.9 + v5.9.1 听声辨位与受击反击 (参考包 bp_ort_v5.9_audio_hit_react_complete_2026-12-28)
+// 参考模块本体 0 改动 (文件名带点 → 用 #[path] 声明成合法模块名)
+#[allow(dead_code)] // 参考模块有参考模块里未用到但保留下来的字段/变体
+#[path = "bots/cmds/audio_awareness_v5.9.rs"]
+mod audio_awareness_v5_9;
+#[allow(dead_code)]
+#[path = "bots/cmds/hit_react_evade_v5.9.rs"]
+mod hit_react_evade_v5_9;
+#[allow(dead_code)]
+#[path = "bots/cmds/titan_audio_and_hit_react_v5.9.1.rs"]
+mod titan_audio_and_hit_react_v5_9_1;
+
 pub struct HooksPlugin {
     pub bots: Bots,
     pub disguise: Disguise,

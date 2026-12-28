@@ -44,10 +44,14 @@ pub(super) mod aggro_lane_v58;
 pub(super) mod killfeed_v58;
 pub(super) mod v58_apply;
 pub(super) mod titan_killfeed_adapter_v581; // v5.8.1: 泰坦轻量化接入战报系统
+// v5.9 + v5.9.1 听声辨位与受击反击 (参考包 bp_ort_v5.9_audio_hit_react_complete_2026-12-28)
+// 三个参考模块本体 0 改动, 在 lib.rs 用 #[path] 声明为 crate 级模块
+pub(super) mod v59_apply;
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);
     v58_apply::reset(); // v5.8: 清空战报追踪器 (换局/换图)
+    v59_apply::reset(); // v5.9: 清空听声记忆/受击反应状态
 }
 
 pub(super) fn get_cmd(
@@ -255,6 +259,11 @@ pub(super) fn get_cmd(
                     get_player_index(player),
                     helper.globals.curTime,
                 );
+            }
+            // v5.9 听声辨位与受击反击: 铁驭受击扭身/跳蹲/残血撤掩体 + 战术技能
+            // (铁驭瞄准不动: 仍由 v4.6 受击急转 / v5.1.1 听声回头 / human_aim 负责)
+            if !v55_active && !v57_active {
+                v59_apply::iron_tick_and_apply_v59(&mut cmd, player, &helper, local_data);
             }
             // v5.4 (参考包 community_taunts): 击杀后社区嘲讽 —— 必须排在所有机动/战斗/Layer0/蓄力之后覆写
             if !v55_active && !v57_active {

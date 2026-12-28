@@ -1097,6 +1097,20 @@ pub(super) fn titan_combat(
         );
     }
 
+    // ===== v5.9 + v5.9.1 泰坦听声辨位与受击反击 (参考包 audio_hit_react_complete) =====
+    // 听声防偷背(抓钩/喷气/拔电池) / 骑乘交烟 / 高爆发开盾(OffHand1) / 横冲(Dodge) / 限速转身
+    // v5.7 任一层接管 (核爆逃生/雷烟/团队配合/读盾/蹲射) 时让位, 不抢它们的走位
+    if !v57_t_active {
+        crate::bots::cmds::v59_apply::titan_tick_and_apply_v59(
+            &mut cmd,
+            player,
+            helper,
+            local_data,
+            v57_ctx.target_pos,
+            v57_ctx.has_los,
+        );
+    }
+
     cmd.camera_angles = cmd.world_view_angles;
     cmd
 }
