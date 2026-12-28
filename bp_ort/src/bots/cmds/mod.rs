@@ -39,9 +39,14 @@ pub(super) mod pilot_frag_cook_v57;
 pub(super) mod pilot_move_tact_v57;
 pub(super) mod titan_own_smoke_guard_v572; // v5.7.2: 电子烟阵营校验 + 留烟反骑乘
 pub(super) mod v57_apply;
+// v5.8 战报感知与全局仇恨脑 (参考包 bp_ort_v5.8_killfeed_aggro_brain_2026-12-28)
+pub(super) mod aggro_lane_v58;
+pub(super) mod killfeed_v58;
+pub(super) mod v58_apply;
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);
+    v58_apply::reset(); // v5.8: 清空战报追踪器 (换局/换图)
 }
 
 pub(super) fn get_cmd(
@@ -238,6 +243,18 @@ pub(super) fn get_cmd(
             // v5.7 完整合并包: 铁驭反泰坦节奏 / 捏雷空爆 / 滑铲跳 (v5.5 已接管本 tick 则让位)
             let v57_active =
                 v57_apply::iron_tick_and_apply_v57(&mut cmd, player, &helper, local_data, v55_active);
+            // v5.8 战报感知: 连死换线 —— 前进中往风险最低的路线偏航 (只叠横向推力, 不改寻路)
+            if !v55_active && !v57_active {
+                let mut v58v = Vector3::ZERO;
+                let origin58 = unsafe { *player.get_origin(&mut v58v) };
+                v58_apply::pilot_lane_steer(
+                    &mut cmd,
+                    origin58,
+                    player.m_iTeamNum,
+                    get_player_index(player),
+                    helper.globals.curTime,
+                );
+            }
             // v5.4 (参考包 community_taunts): 击杀后社区嘲讽 —— 必须排在所有机动/战斗/Layer0/蓄力之后覆写
             if !v55_active && !v57_active {
                 taunt_v54::tick_and_apply(&mut cmd, player, &helper, local_data);

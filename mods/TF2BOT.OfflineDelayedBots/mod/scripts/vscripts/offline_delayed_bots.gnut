@@ -91,6 +91,9 @@ array<float> tf2botKdNextReroll = []
 array<int> tf2botLastKillTitan = []
 array<vector> tf2botLastKillPos = []
 // v4.1: 上把死在哪 (复活换线记忆) + 公屏互动限流
+// v5.8: 公开战报 (kill feed) 队列 —— 给 DLL 全局仇恨脑 (bp_ort v5.8)
+array<string> tf2botKillFeed = []
+int tf2botKillFeedSeq = 0
 array<vector> tf2botLastDeathPos = []
 array<float> tf2botLastDeathTime = []
 float tf2botChatLastGlobal = -999.0
@@ -521,6 +524,8 @@ void function TF2BOT_OfflineTitanHunters_Run()
 	tf2botLastDeathTime = []
 	tf2botChatLastBot = []
 	tf2botSaidGg = false
+	// v5.8: 清空战报队列 (seq 不回零, 保持单调递增避免 DLL 去重漏事件)
+	tf2botKillFeed = []
 	for ( int lx = 0; lx < 64; lx++ )
 	{
 		tf2botLastDeathPos.append( Vector( 0, 0, 0 ) )
@@ -1287,6 +1292,35 @@ void function TF2BOT_OfflineOnPlayerKilled( entity victim, entity attacker, var 
 		return
 	tf2botKillState.revengeUntil[ ai ] = Time() + 2.5
 	tf2botKillState.revengeTeam[ ai ] = victim.GetTeam()
+	// v5.8: 公开战报 (kill feed) → DLL 全局仇恨脑 (制裁捞薯条 / 复仇 / 换线)
+	{
+		int kfKind = 3
+		bool kfIsPlayer = false
+		try { kfIsPlayer = victim.IsPlayer() } catch ( kfe1 ) {}
+		if ( kfIsPlayer )
+		{
+			bool kfIsTitan = false
+			try { kfIsTitan = victim.IsTitan() } catch ( kfe2 ) {}
+			kfKind = kfIsTitan ? 2 : 1
+		}
+		int kfVi = -1
+		try { kfVi = victim.GetPlayerIndex() } catch ( kfe3 ) {}
+		int kfVTeam = 0
+		try { kfVTeam = victim.GetTeam() } catch ( kfe4 ) {}
+		vector kfPos = Vector( 0, 0, 0 )
+		try { kfPos = victim.GetOrigin() } catch ( kfe5 ) {}
+		tf2botKillFeedSeq++
+		tf2botKillFeed.append( "" + tf2botKillFeedSeq + ":" + ai + ":" + attacker.GetTeam() + ":" + kfVi + ":" + kfVTeam + ":" + kfKind + ":" + int( kfPos.x ) + ":" + int( kfPos.y ) + ":" + int( kfPos.z ) )
+		// 只留最近 8 条 (Squirrel 2.x 的 array 没有可靠的 remove(0) → 显式重建)
+		if ( tf2botKillFeed.len() > 8 )
+		{
+			array<string> kfKeep = []
+			int kfStart = tf2botKillFeed.len() - 8
+			for ( int kfi = kfStart; kfi < tf2botKillFeed.len(); kfi++ )
+				kfKeep.append( tf2botKillFeed[ kfi ] )
+			tf2botKillFeed = kfKeep
+		}
+	}
 	// v3.9.5 K/D 统计 (只统计 bot 的)
 	if ( ai < tf2botKdKills.len() )
 		tf2botKdKills[ ai ]++
@@ -1510,6 +1544,10 @@ void function TF2BOT_OfflineRefreshAggroHints()
 		if ( botsNow.len() > 0 )
 			TF2BOT_MaybeSay( botsNow[ RandomInt( botsNow.len() ) ], "gg" )
 	}
+
+	// ---- v5.8: 公开战报 (kill feed) → DLL 全局仇恨脑 ----
+	foreach ( string kfr in tf2botKillFeed )
+		s += "kf:" + kfr + ";"
 
 	tf2botAggroHints = s
 }

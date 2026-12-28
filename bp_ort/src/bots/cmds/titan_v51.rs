@@ -106,18 +106,36 @@ pub fn pick_highest_threat_target_ex(
     focus_idx: Option<usize>,
     focus_bonus: f32,
 ) -> Option<ThreatCandidate> {
+    pick_highest_threat_target_ex_v58(st, now, own_titan_class, cands, focus_idx, focus_bonus, None)
+}
+
+/// v5.8: 再加一层公开战报倾斜分 `v58 = Some((idx, bonus))` (制裁捞薯条 26 / 复仇 20 / 集火助攻 16)
+/// 只调优先级: 即时威胁分 (dmg_threat 最高 140 / 贴脸 +55) 远大于 26 分, 不会隔墙盯仇人
+pub fn pick_highest_threat_target_ex_v58(
+    st: &mut TitanAggroState,
+    now: f32,
+    own_titan_class: &str,
+    cands: &[ThreatCandidate],
+    focus_idx: Option<usize>,
+    focus_bonus: f32,
+    v58: Option<(usize, f32)>,
+) -> Option<ThreatCandidate> {
     if cands.is_empty() {
         st.locked_idx = None;
         return None;
     }
 
     let score_of = |c: &ThreatCandidate| -> f32 {
-        let base = score_titan_threat(c, own_titan_class);
+        let mut base = score_titan_threat(c, own_titan_class);
         if Some(c.idx) == focus_idx && focus_bonus != 0.0 {
-            base + focus_bonus
-        } else {
-            base
+            base += focus_bonus;
         }
+        if let Some((vi, vb)) = v58 {
+            if c.idx == vi {
+                base += vb;
+            }
+        }
+        base
     };
 
     let mut best: Option<ThreatCandidate> = None;

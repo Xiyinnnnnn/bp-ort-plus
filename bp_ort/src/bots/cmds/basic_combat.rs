@@ -1885,6 +1885,8 @@ fn aggro_pick_target<'a>(
     }
 
     let mut candidates: Vec<(f32, usize, &'a mut CPlayer)> = Vec::new();
+    // v5.8: 战报仇恨脑候选元数据 (planner 打分用)
+    let mut v58_items: Vec<super::v58_apply::V58Cand> = Vec::new();
 
     // v3.6 脚本仇恨提示: 击杀队友的复仇目标 / CTF 扛旗手
     let hints_pack = script_aggro_hints(now);
@@ -1998,11 +2000,38 @@ fn aggro_pick_target<'a>(
             }
         }
 
+        v58_items.push(super::v58_apply::V58Cand {
+            idx: tidx,
+            is_titan: false,
+            is_pilot: true,
+            is_grunt: false,
+            dist: d,
+            has_los: d < 1800.,
+            attacking_me: hints
+                .iter()
+                .any(|(k, h, ht)| *k == 5 && *h == my_index && *ht as usize == tidx),
+            ally_engaging: tidx < shared_data.claimed_targets.len() && {
+                let (until, owner) = shared_data.claimed_targets[tidx];
+                now < until && owner as usize != my_index
+            },
+            hp_ratio: (hp as f32 / t.m_iMaxHealth.max(1) as f32).clamp(0., 1.),
+        });
+
         candidates.push((score, tidx, t));
     }
 
     if candidates.is_empty() {
         return None;
+    }
+
+    // v5.8 战报仇恨倾斜: 制裁捞薯条 / 个人复仇 / 队友集火助攻 (只调优先级, 不抢眼前贴脸威胁)
+    if let Some((v58_idx, v58_bonus, v58_flags)) =
+        super::v58_apply::planner_bonus(team, my_index, false, now, &v58_items)
+    {
+        if let Some(c) = candidates.iter_mut().find(|c| c.1 == v58_idx) {
+            c.0 += v58_bonus;
+        }
+        super::v58_apply::log_aggro("pilot", my_index, v58_idx, v58_bonus, v58_flags, now);
     }
 
     candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -2159,12 +2188,27 @@ pub(super) struct HazardHint {
     pub team: i32,
 }
 
+/// v5.8: gnut `kf:` token — 公开战报 (kill feed) 事件
+/// 格式 "kf:seq:killerIdx:killerTeam:victimIdx:victimTeam:victimKind:x:y:z"
+/// victimKind 1 铁驭 / 2 泰坦 / 3 小兵; victimIdx = -1 表示非玩家 (小兵/泰坦 NPC)
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct KillFeedHint {
+    pub seq: u32,
+    pub killer: usize,
+    pub killer_team: i32,
+    pub victim: i32,
+    pub victim_team: i32,
+    pub victim_kind: u8,
+    pub pos: [f32; 3],
+}
+
 #[derive(Clone, Default)]
 pub(super) struct ScriptHints {
     pub(super) tokens: Vec<(u8, usize, i32)>,
     pub(super) kills: Vec<KillHint>, // v4.1 token, v5.4 扩成带受害者类型/坐标
     pub(super) smokes: Vec<(f32, f32, f32, i32)>, // v5.7.2: 加 team (0 = 读不到, DLL 侧兜底)
     pub(super) hazards: Vec<HazardHint>, // v5.5: hz token (投掷物)
+    pub(super) killfeed: Vec<KillFeedHint>, // v5.8: kf token (公开战报)
 
     pub(super) anchors: Vec<(f32, f32, f32)>, // v3.9.1: 预烘焙勾爪锚点 (map_routes_*.json -> gnut 回填)
     pub(super) mapname: String,                // v47: gnut token "mp:<map>" (用来加载 tf2bot_mobility/<map>.txt)
@@ -2193,6 +2237,23 @@ pub(super) fn script_aggro_hints(now: f32) -> ScriptHints {
                     let parts: Vec<&str> = tok.split(':').collect();
                     if parts.len() == 2 && parts[0] == "mp" {
                         sh.mapname = parts[1].to_string();
+                        continue;
+                    }
+                    if parts.len() >= 10 && parts[0] == "kf" {
+                        let kf = KillFeedHint {
+                            seq: parts[1].parse::<u32>().unwrap_or(0),
+                            killer: parts[2].parse::<usize>().unwrap_or(0),
+                            killer_team: parts[3].parse::<i32>().unwrap_or(0),
+                            victim: parts[4].parse::<i32>().unwrap_or(-1),
+                            victim_team: parts[5].parse::<i32>().unwrap_or(0),
+                            victim_kind: parts[6].parse::<u8>().unwrap_or(1),
+                            pos: [
+                                parts[7].parse::<f32>().unwrap_or(0.),
+                                parts[8].parse::<f32>().unwrap_or(0.),
+                                parts[9].parse::<f32>().unwrap_or(0.),
+                            ],
+                        };
+                        sh.killfeed.push(kf);
                         continue;
                     }
                     if parts.len() >= 9 && parts[0] == "hz" {
@@ -3182,6 +3243,56 @@ struct MobProbe {
     no_jump: bool,
     step_mask: u8,
     lane_dir: u8,
+}
+
+/// v5.8: 地图包围盒 (世界单位, 取自 mobility 量化格的 J/S/H 行) → 换线学习分带用
+pub(super) fn map_bbox(mapname: &str) -> Option<(f32, f32, f32, f32)> {
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<(String, Option<(f32, f32, f32, f32)>)>> = OnceLock::new();
+    let m = CACHE.get_or_init(|| Mutex::new((String::new(), None)));
+    let mut g = m.lock();
+    if g.0 != mapname && !mapname.is_empty() {
+        g.0 = mapname.to_string();
+        g.1 = None;
+        let mut bases: Vec<String> = vec![
+            "R2Northstar/tf2bot_mobility".to_string(),
+            "Titanfall2/R2Northstar/tf2bot_mobility".to_string(),
+        ];
+        if let Ok(dir) = std::env::var("TF2BOT_MOBILITY_DIR") {
+            bases.push(dir);
+        }
+        'outer: for b in &bases {
+            let p = format!("{}/{}.txt", b, mapname);
+            if let Ok(txt) = std::fs::read_to_string(&p) {
+                let (mut x0, mut x1) = (f32::MAX, f32::MIN);
+                let (mut y0, mut y1) = (f32::MAX, f32::MIN);
+                for line in txt.lines() {
+                    let mut it = line.split_whitespace();
+                    let kind = it.next().unwrap_or("");
+                    if !matches!(kind, "J" | "S" | "H") {
+                        continue;
+                    }
+                    let ax: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(-999999);
+                    let ay: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(-999999);
+                    if ax <= -999999 || ay <= -999999 {
+                        continue;
+                    }
+                    let x = ax as f32 * 60.0;
+                    let y = ay as f32 * 60.0;
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+                if x1 > x0 && y1 > y0 {
+                    g.1 = Some((x0, x1, y0, y1));
+                }
+                break 'outer;
+            }
+        }
+    }
+    g.1
 }
 
 /// v47: 按地图名懒加载 tf2bot_mobility/<map>.txt (60u 量化格), 再按当前坐标查三张表

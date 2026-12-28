@@ -26,7 +26,7 @@ use super::titan_v501::{
 };
 use super::titan_v502::{step_trio_boost, TrioBoostIn};
 use super::titan_v51::{
-    get_legion_aim_tuning, pick_highest_threat_target_ex, step_no_standoff_and_anti_static,
+    get_legion_aim_tuning, pick_highest_threat_target_ex_v58, step_no_standoff_and_anti_static,
     titan_class_str, ThreatCandidate, ThreatEntityKind,
 };
 use super::titan_v52::{
@@ -1248,13 +1248,39 @@ fn titan_fallback_target<'a>(
         }
     }
 
-    let picked = pick_highest_threat_target_ex(
+    // v5.8 战报仇恨倾斜: 制裁捞薯条 / 个人复仇 / 集火助攻 (只调优先级, 不抢眼前贴脸威胁)
+    let v58_items: Vec<super::v58_apply::V58Cand> = cands
+        .iter()
+        .filter(|c| c.idx < 0x10000)
+        .map(|c| super::v58_apply::V58Cand {
+            idx: c.idx,
+            is_titan: matches!(c.kind, ThreatEntityKind::EnemyTitan),
+            is_pilot: matches!(
+                c.kind,
+                ThreatEntityKind::EnemyPilot | ThreatEntityKind::RodeoPilotOnAlly
+            ),
+            is_grunt: matches!(
+                c.kind,
+                ThreatEntityKind::EnemyGruntOrSpectre | ThreatEntityKind::EnemyReaperOrTurret
+            ),
+            dist: c.dist,
+            has_los: c.has_los,
+            attacking_me: c.dmg_dealt_to_me_2s > 0.0,
+            // 近似: 主 T 附近 focus 目标 = 队友正在打的 (引擎无「队友是否在攻击」API)
+            ally_engaging: focus_idx == Some(c.idx),
+            hp_ratio: 1.0,
+        })
+        .collect();
+    let v58_bonus = super::v58_apply::titan_planner_bonus(team, my_idx, now, &v58_items);
+
+    let picked = pick_highest_threat_target_ex_v58(
         &mut local_data.titan_aggro,
         now,
         own_str,
         &cands,
         focus_idx,
         25.0,
+        v58_bonus,
     )?;
     let i = cands.iter().position(|c| c.idx == picked.idx)?;
     let (pp, pos, los) = ents[i];
