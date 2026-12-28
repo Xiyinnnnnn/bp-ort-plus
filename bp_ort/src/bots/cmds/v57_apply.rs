@@ -21,7 +21,8 @@ use crate::{
     utils::{get_net_var, get_weaponx_name, lookup_ent},
 };
 
-use super::basic_combat::script_aggro_hints;
+use super::hazard_v55::evaluate_hazard_evasion;
+use super::v55_v56_apply::collect_enemy_hazards;
 use super::pilot_anti_titan_v57::{AntiTitanCtx, AntiTitanState};
 use super::pilot_frag_cook_v57::{FragCookCtx, FragCookState};
 use super::pilot_move_tact_v57::{MovementTacticalCtx, PilotTactical, SlideHopState};
@@ -30,7 +31,7 @@ use super::titan_bait_nuke_v57::{
 };
 use super::titan_crouch_peek_v571::{evaluate_titan_crouch_peek, TitanCrouchPeekCtx};
 use super::titan_own_smoke_guard_v572::{
-    evaluate_own_smoke_rodeo_hold, is_enemy_electric_smoke, OwnSmokeHoldCtx,
+    evaluate_own_smoke_rodeo_hold, OwnSmokeHoldCtx,
 };
 use super::titan_teamplay_v57::{
     evaluate_titan_teamplay, FriendlyBatteryCarrierInfo, FriendlyTitanRodeoInfo, TitanTeamplayCtx,
@@ -493,6 +494,10 @@ pub(super) fn titan_tick_and_apply(
 
     let nuke = nearest_nuke_threat(origin, team, helper);
     let rodeoed_now = enemy_pilot_near(origin, team, helper);
+    // v5.7.3: 泰坦侧也吃 v5.5 雷烟规避 (README: 雷烟与核爆逃生同为最高优先级)
+    // 构造与铁驭共用 collect_enemy_hazards (hz 按 team 过滤 / sm 走阵营校验, 自己的烟不算)
+    let (hazards, smoke_near, inside_enemy_smoke) =
+        collect_enemy_hazards(now, team, origin, local_data);
 
     // ---- 3. 敌盾近似: 「在开火但打不掉血」持续 >=0.45s → 按敌机型号映射成盾 (引擎无护盾 API) ----
     let firing = ctx.has_los && (cmd.buttons & Action::Attack as u32) != 0;
@@ -526,31 +531,48 @@ pub(super) fn titan_tick_and_apply(
         EnemyShieldState::None
     };
 
+    // ---- 1a. v5.5 雷烟规避 (泰坦侧, v5.7.3 补): 与核爆逃生同优先级, 无条件打断 ----
+    if !hazards.is_empty() {
+        let out = evaluate_hazard_evasion(
+            [origin.x, origin.y, origin.z],
+            true,  // is_titan → 危险半径/权重按泰坦表
+            false, // is_rodeoing_enemy_titan: 泰坦本身不骑泰坦
+            smoke_near,
+            &hazards,
+        );
+        if out.active {
+            cmd.buttons &= !(Action::Attack as u32
+                | Action::Melee as u32
+                | Action::OffHand0 as u32
+                | Action::OffHand2 as u32
+                | Action::OffHand3 as u32
+                | Action::OffHand4 as u32
+                | Action::Duck as u32);
+            apply_move_local(cmd, out.move_xy);
+            let dashed = out.trigger_dodge && dash_ready;
+            if dashed {
+                cmd.buttons |= Action::Dodge as u32;
+                local_data.last_dodge = now;
+            }
+            local_data.taunt.cancel();
+            log_v57("hazard", now, || {
+                log::info!(
+                    "TF2BOT v5.7.3 titan_hazard: n={} urgency={:.2} dodge={} smoke_near={} class={:?} self=({:.0},{:.0})",
+                    hazards.len(),
+                    out.urgency,
+                    dashed,
+                    smoke_near,
+                    own_class,
+                    origin.x,
+                    origin.y
+                );
+            });
+            return true;
+        }
+    }
+
     // ---- 1b. v5.7.2 留烟反骑乘: 自己刚放烟 + 正被骑乘 → 原地短蹲 (逼背上铁驭吃满电烟) ----
     {
-        // 敌方烟判定走阵营校验 (README v5.7.2 第 1 条: 严禁一律当敌方, 也严禁用自己的烟当敌方)
-        let mut inside_enemy_smoke = false;
-        {
-            let hints = script_aggro_hints(now);
-            for (x, y, z, st) in hints.smokes.iter() {
-                let sp = Vector3::new(*x, *y, *z);
-                let dxy = ((origin.x - sp.x).powi(2) + (origin.y - sp.y).powi(2)).sqrt();
-                let smoke_team = if *st == 0 { None } else { Some(*st) };
-                if !is_enemy_electric_smoke(
-                    team,
-                    smoke_team,
-                    dxy,
-                    now,
-                    local_data.v57_own_smoke_t,
-                ) {
-                    continue;
-                }
-                if distance3(origin, sp) < 240.0 {
-                    inside_enemy_smoke = true;
-                    break;
-                }
-            }
-        }
         let mut enemy_titan_near = 0u32;
         for t in enemy_titan_iterator(helper, team) {
             let mut tv = Vector3::ZERO;
@@ -796,7 +818,10 @@ pub(super) fn titan_tick_and_apply(
             ),
             None => (true, true),
         };
-        let hazard_now = nuke.is_some() || rodeoed_now || (cmd.buttons & Action::Dodge as u32) != 0;
+        let hazard_now = nuke.is_some()
+            || rodeoed_now
+            || !hazards.is_empty()
+            || (cmd.buttons & Action::Dodge as u32) != 0;
         let cout = evaluate_titan_crouch_peek(TitanCrouchPeekCtx {
             is_titan: true,
             is_ronin: matches!(own_class, TC::Ronin),

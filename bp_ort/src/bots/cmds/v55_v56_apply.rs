@@ -86,57 +86,9 @@ pub(super) fn iron_tick_and_apply(
 
     // ================= 1. hazard_evasion_v5.5 (最高优先级) =================
     {
-        let hints = script_aggro_hints(now);
-        let mut hazards: Vec<HazardEntity> = Vec::new();
-        for h in hints.hazards.iter() {
-            if h.team == team {
-                continue;
-            }
-            let kind = match h.kind {
-                1 => HazardKind::FragGrenade,
-                2 => HazardKind::ArcGrenade,
-                3 => HazardKind::GravityStar,
-                4 => HazardKind::Firestar,
-                5 => HazardKind::ElectricSmoke,
-                6 => HazardKind::Tick,
-                _ => continue,
-            };
-            hazards.push(HazardEntity {
-                kind,
-                pos: h.pos,
-                vel: h.vel,
-                is_enemy: true,
-                time_to_detonate: None,
-            });
-        }
-        // 电烟体积 (gnut sm: token, v5.7.2 起带 team 段) —— 阵营必须比对, 严禁一律当敌方:
-        //   team 读不到(0) 且在「自己放烟 2.5s 内 + 320u 内」→ 按己方烟处理 (README v5.7.2 第 1 条)
-        let mut smoke_near = false;
-        for (x, y, z, st) in hints.smokes.iter() {
-            let sp = Vector3::new(*x, *y, *z);
-            let dxy = ((origin.x - sp.x).powi(2) + (origin.y - sp.y).powi(2)).sqrt();
-            let smoke_team = if *st == 0 { None } else { Some(*st) };
-            let is_enemy_smoke = is_enemy_electric_smoke(
-                team,
-                smoke_team,
-                dxy,
-                now,
-                local_data.v57_own_smoke_t,
-            );
-            if !is_enemy_smoke {
-                continue; // 己方/自己的烟 → 不当威胁 (不然骑乘时会被自己队友的烟逼下车)
-            }
-            if distance3(origin, sp) < 260.0 {
-                smoke_near = true;
-            }
-            hazards.push(HazardEntity {
-                kind: HazardKind::ElectricSmoke,
-                pos: [*x, *y, *z],
-                vel: [0.0; 3],
-                is_enemy: true,
-                time_to_detonate: None,
-            });
-        }
+        // v5.7.3: 构造逻辑抽成 collect_enemy_hazards (泰坦侧也要用同一套)
+        let (hazards, smoke_near, _inside_enemy_smoke) =
+            collect_enemy_hazards(now, team, origin, local_data);
 
         if !hazards.is_empty() {
             let out = evaluate_hazard_evasion(
@@ -440,4 +392,65 @@ pub(super) fn northstar_repo_apply(
         );
     });
     true
+}
+
+/// v5.7.3: 敌方投掷物 (hz token) + 敌方电烟 (sm token) → hazard 列表. 铁驭与泰坦共用.
+/// - hz: `team` 段直接比对 (`h.team == 自己队` → 跳过)
+/// - sm: v5.7.2 起带 team 段; 阵营比对走 `is_enemy_electric_smoke`
+///   (team 读不到(0) 且「自己放烟 2.5s 内 + 320u 内」→ 按己方烟, 不躲)
+/// 返回 (hazards, 260u 内敌方烟?, 240u 内敌方烟?)
+pub(super) fn collect_enemy_hazards(
+    now: f32,
+    team: i32,
+    origin: Vector3,
+    local_data: &BotData,
+) -> (Vec<HazardEntity>, bool, bool) {
+    let hints = script_aggro_hints(now);
+    let mut hazards: Vec<HazardEntity> = Vec::new();
+    for h in hints.hazards.iter() {
+        if h.team == team {
+            continue;
+        }
+        let kind = match h.kind {
+            1 => HazardKind::FragGrenade,
+            2 => HazardKind::ArcGrenade,
+            3 => HazardKind::GravityStar,
+            4 => HazardKind::Firestar,
+            5 => HazardKind::ElectricSmoke,
+            6 => HazardKind::Tick,
+            _ => continue,
+        };
+        hazards.push(HazardEntity {
+            kind,
+            pos: h.pos,
+            vel: h.vel,
+            is_enemy: true,
+            time_to_detonate: None,
+        });
+    }
+    let mut smoke_near = false;
+    let mut smoke_close = false;
+    for (x, y, z, st) in hints.smokes.iter() {
+        let sp = Vector3::new(*x, *y, *z);
+        let dxy = ((origin.x - sp.x).powi(2) + (origin.y - sp.y).powi(2)).sqrt();
+        let smoke_team = if *st == 0 { None } else { Some(*st) };
+        if !is_enemy_electric_smoke(team, smoke_team, dxy, now, local_data.v57_own_smoke_t) {
+            continue; // 己方/自己的烟 → 不当威胁
+        }
+        let d3 = distance3(origin, sp);
+        if d3 < 260.0 {
+            smoke_near = true;
+        }
+        if d3 < 240.0 {
+            smoke_close = true;
+        }
+        hazards.push(HazardEntity {
+            kind: HazardKind::ElectricSmoke,
+            pos: [*x, *y, *z],
+            vel: [0.0; 3],
+            is_enemy: true,
+            time_to_detonate: None,
+        });
+    }
+    (hazards, smoke_near, smoke_close)
 }
