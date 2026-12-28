@@ -44,7 +44,7 @@ Titanfall 2 / Northstar 拟人化 Bot 增强分支，底为 [catornot/bp-ort](ht
 | 受击反击 v5.9 | 铁驭：受击扭身横移 / 首 0.14s 起跳破坏准星 / 0.18~0.42s 蹲抖 / 残血撤掩体 + 交战术技能；泰坦：高爆发开盾（`OffHand1`）、横冲（`Dodge`）、被骑乘交烟、背后 240u 拍击、转身限速 185~265°/s | `hit_react_evade_v5.9.rs`、`titan_audio_and_hit_react_v5.9.1.rs` |
 | 战报感知 v5.8 | kill feed 驱动全局仇恨：捞薯条（bounty）/ 90s 复仇 / 队友集火助攻加分（+26/+20/+16）；连死换线学习（risk≥1.65 绕主路）；泰坦侧加 `is_at_or_rodeo` 护栏（远处普通铁驭清零加分） | `killfeed_v58.rs`、`aggro_lane_v58.rs`、`v58_apply.rs`、`titan_killfeed_adapter_v581.rs` |
 | 铁驭投掷 | 榴弹抛物线解算 + 速度提前量 + 140u 防自爆净空 + 温雷 | `solve_grenade_ballistics` |
-| 瞄准 | FOV 门控 铁驭 ±55°/±42°、泰坦 ±80°/±55°；单帧角速度钳位 260 / 380（受击）/ 320°/s；确认延迟 0.30 / 0.10~0.14s | `human_aim`、`titan_optics` |
+| 瞄准 | FOV 门控 铁驭 ±55°/±42°、泰坦 ±80°/±55°；单帧角速度钳位 / 确认延迟自 v6.1 起按难度预设缩放，自 v6.2 起默认 SweatyAce 实际为 230.6°/s（受击 380）、确认 0.15~0.23s | `human_aim`、`titan_optics` |
 | 瞄准点 | 射线起点=泰坦眼位 +120u；质心 泰坦 +95u、铁驭 +36u | `titan_v52.rs` |
 | 泰坦感知 | 目标回退评分、LOS 门槛、重火力压制 | `titan_v493.rs` |
 | 泰坦剧本 | 七机「起手→连招→收手」 | `titan_playbooks.rs` |
@@ -65,6 +65,12 @@ Titanfall 2 / Northstar 拟人化 Bot 增强分支，底为 [catornot/bp-ort](ht
 | 铁驭 v5.7 | 反泰坦露头-开炮-缩回节奏 + 火焰星糊驾驶舱；捏雷空爆（3.5s 引信 - 飞行 - 0.18s）；滑铲跳保速 / 空中变向 / 战术技能真时机 | `pilot_anti_titan_v57.rs`、`pilot_frag_cook_v57.rs`、`pilot_move_tact_v57.rs` |
 | 泰坦 v5.7.3 | 泰坦侧也吃雷烟规避（`collect_enemy_hazards` 铁驭/泰坦共用；停火/停技能/放蹲 + 逃跑向量 + Dodge 门控） | `v57_apply.rs`（1a 段） |
 | 泰坦拟人 v5.3.5 | 卡视野拉扯 / 北极星满蓄力 / 被偷电池下机捡回；墙角脱困（v5.3.2） | `titan_v53.rs`、`titan_combat.rs` |
+| 双通道 v6.0 | Body（世界移动方向）与 Eyes（准星/开火）解耦，tick 末尾按最终视角统一投影（后置层改视角不再带偏脚步）；开火/开镜不锁脚（按武器策略补最小横移）；强腰射枪近中距/空中抑制 ADS | `dual_channel_mixer_v6.0.rs`、`weapon_mobility_policy_v6.0.rs`、`v60_apply.rs` |
+| 拟人档位 v6.1 | 三档预设 Casual / Veteran / SweatyAce（反应、跟枪、锥角、抖步、闪避跳、残血补刀、泰坦转枪与锥角）；环境变量 `BPORT_TIER=Casual\|Veteran\|SweatyAce`，默认 `SweatyAce` | `sweaty_human_preset_v6.1.rs`、`v60_apply.rs::tier` |
+| 去挂感瞄准 v6.2 | 默认档铁驭瞄准降到「熟练老鸟」（索敌 0.15~0.23s、跟枪 275°/s、甩枪 395°/s、锥角 ×0.94、高速空中目标折扣 0.727）；切目标时准星已在 ±22° 内 → 反应 0.085s；首甩 2.2° 过冲 0.22s 回稳 | `aim_de_robot_and_preaim_v6.2.rs`、`human_aim`、`v62_apply.rs::pilot_preset` |
+| 赶路预瞄 v6.2 | 无视野目标时枪口稳在胸口水平线 -1.5°（钳 ±5°，上方有威胁 -42~-5°）；听到声音或前方 300u 有转角/门框时提前架过去；写回 `aim_cur`（真预瞄）；抓钩/滑索抬头时让位 | `compute_traverse_preaim`、`v62_apply.rs` |
+| 长枪纪律 v6.2 | 带瞄具长枪（狙击/DMR/双管/G2/Hemlok/充能步枪）：敌 <560u 回撤掩体、<390u 切副武器、换弹或血 <65% 缩墙角、偏离掩体拉回、全程禁向空地前压 | `scoped_cover_discipline_v6.2.rs`、`v62_apply.rs` |
+| 飞天防空 v6.2 | 侧向 ≤145u 有墙起跳墙跑；平地 ≥195u 链滑铲跳（滑铲只跟起跳配对）；友军 <260u 横向斥力防扎堆；头顶 dz>75u（听声线索 / 打我的人）抬头搜索 | `pilot_air_bias_and_anti_clump_v6.2.rs`、`v62_apply.rs` |
 
 Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，仅超射程时让位。
 
@@ -72,6 +78,9 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 
 | 版本 | 主要内容 |
 |---|---|
+| v6.2 | 去挂感瞄准 + 赶路胸口水平预瞄 + 长枪掩体纪律 + 飞天防空防扎堆：`aim_de_robot_and_preaim`（SweatyAce 的铁驭瞄准数值被熟练老鸟档顶掉；预瞄到位反应 0.085s；首甩过冲回稳）+ `scoped_cover_discipline`（长枪回掩体/切副武器/禁前压）+ `pilot_air_bias_and_anti_clump`（找墙起跳、平地链滑铲跳、友军斥力、抬头防空）；接线层 `v62_apply.rs`，铁驭在 v5.9 之后 / v6.0 之前跑，v5.5/v5.7 接管或 v5.9 听声瞥枪接管时让位；泰坦只吃预瞄 |
+| v6.1 | 三档拟人预设 `BotDifficultyTier`（Casual / Veteran / SweatyAce）：反应、跟枪/甩枪、开火锥角、抖步换向、受击闪避跳、残血补刀、泰坦转枪与锥角全部可按档切换；`BPORT_TIER` 环境变量覆盖，默认 `SweatyAce` |
+| v6.0 | 双通道跑打：`dual_channel_mixer_v6.0`（Body 世界方向 + Eyes 准星，tick 末尾统一世界→视角投影）+ `weapon_mobility_policy_v6.0`（腰射跑打 / 短开镜 / 泰坦不锁脚三类策略）；开火/开镜不再停脚；接线层 `v60_apply.rs` |
 | v5.9 | 听声辨位与受击反击：`audio_awareness`（半径/延迟/误差全按参考参数）+ `hit_react_evade`（铁驭受击扭身/跳蹲/残血撤）+ `titan_audio_and_hit_react`（泰坦听声防偷背/开盾/横冲/交烟）；铁驭听声预瞄接管旧版 v5.1.1（更灵敏）；声音事件用物理代理喂入（开火 `m_lastFiredTime` / 喷气 / 泰坦重步 / 电烟 / 骑乘） |
 | v5.8.1 | 泰坦轻量接入战报系统：远端普通铁驭清零战报加分（护栏）；泰坦也吃换线偏航（`pick_titan_safe_lane`，risk≥1.9） |
 | v5.8 | 战报感知与全局仇恨脑：gnut `kf:` token（`AddCallback_OnPlayerKilled`）→ 团队 tracker；目标倾斜 +26 制裁 / +20 复仇 / +16 集火；连死换线偏航；顺带修 gnut `hz:` 段 catch 变量重名（曾导致 SERVER 脚本编译失败被踢回主菜单） |
@@ -85,10 +94,12 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 | v5.3.2 | 泰坦墙角脱困：4 向墙距 + V 型墙角口袋 + 门口拉扯 |
 | v5.3.1 | 首个公开版：相对上游的隐私清理、个人路径改相对 + `TF2BOT_MOBILITY_DIR`、ConVar 默认值修复 |
 
-判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 ` / `TF2BOT v5.8 ` / `TF2BOT v5.8.1 ` / `TF2BOT v5.9 `（900ms~1s 限频，写入 `R2Northstar/logs/nslog*.txt`）。
+判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 ` / `TF2BOT v5.8 ` / `TF2BOT v5.8.1 ` / `TF2BOT v5.9 ` / `TF2BOT v6.0 ` / `TF2BOT v6.2 `（900ms~1s 限频，写入 `R2Northstar/logs/nslog*.txt`）。
 
 - v5.8 / v5.8.1：`kf: n= seq= bounty=`、`aggro: pilot|titan bot= tgt= bonus= flags=`、`lane: bot= cur= risk= -> best=`、`titan_lane: bot= cur= risk= -> best=`
 - v5.9：`iron_hit: evade= retreat= jump= crouch= tact= preaim= vis= yaw=`、`titan_react: preaim= shield= dash= smoke= melee= rear= behind= yaw=`
+- v6.0：`mixer selfcheck: east body south dir -> forward= side= right_positive= tier=`、`run_and_gun: iron w= dist= ground= ads= hip= scale= inject= stop= tier=`、`run_and_gun: titan cls= …`
+- v6.2：`pilot: w= preaim= pitch= longgun= back= sidearm= clump= air_jump= slide= overhead= vis= dist= speed=`、`sidearm_switch: w= dist= hp=`、`titan_preaim: pitch= cue= vis=`
 
 ## 真人 MVP 探针
 
