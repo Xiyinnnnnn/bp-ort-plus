@@ -1458,6 +1458,26 @@ void function TF2BOT_OfflineRefreshAggroHints()
 		s += "sm:" + int( o.x ) + ":" + int( o.y ) + ":" + int( o.z ) + ";"
 	}
 
+	// ---- v5.5: 敌方投掷物 (手雷/电弧/重力星/火焰星) → DLL hazard_evasion_v5.5 ----
+	// 格式 "hz:kind:x:y:z:vx:vy:vz:team"  kind 1 frag / 2 arc(emp) / 3 gravity / 4 firestar(thermite)
+	{
+		array<string> hzClasses = [ "mp_weapon_frag_grenade", "mp_weapon_grenade_emp", "mp_weapon_grenade_gravity", "mp_weapon_thermite_grenade" ]
+		for ( int hi = 0; hi < hzClasses.len(); hi++ )
+		{
+			foreach ( entity hze in GetEntArrayByClass_Expensive( hzClasses[ hi ] ) )
+			{
+				if ( !IsValid( hze ) )
+					continue
+				vector ho = hze.GetOrigin()
+				vector hv = Vector( 0, 0, 0 )
+				try { hv = hze.GetVelocity() } catch ( e ) {}
+				int hteam = 0
+				try { hteam = hze.GetTeam() } catch ( e ) {}
+				s += "hz:" + ( hi + 1 ) + ":" + int( ho.x ) + ":" + int( ho.y ) + ":" + int( ho.z ) + ":" + int( hv.x ) + ":" + int( hv.y ) + ":" + int( hv.z ) + ":" + hteam + ";"
+			}
+		}
+	}
+
 	// ---- v4.1: bot 击杀数 (DLL 用来触发连蹲嘲讽) ----
 	foreach ( entity kp in GetPlayerArray() )
 	{

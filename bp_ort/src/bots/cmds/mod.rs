@@ -24,6 +24,12 @@ pub(super) mod titan_v51;
 pub(super) mod titan_v52;
 pub(super) mod taunt_v54;
 pub(super) mod titan_v53;
+// v5.5+v5.6 合并包 (2026-12-28 参考包 bp_ort_v5.5_v5.6_merged_2026-12-27)
+pub(super) mod hazard_v55;
+pub(super) mod grapple_rodeo_v55;
+pub(super) mod wall_parkour_v55;
+pub(super) mod northstar_repo_v56;
+pub(super) mod v55_v56_apply;
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);
@@ -218,8 +224,12 @@ pub(super) fn get_cmd(
         },
         4..=10 => {
             let mut cmd = basic_combat::basic_combat(player, &helper, sim_type, local_data, shared);
+            // v5.5+v5.6 合并包: 雷烟规避 > 抓钩骑泰坦 > 蹭墙跳 (激活时已把 taunt.cancel())
+            let v55_active = v55_v56_apply::iron_tick_and_apply(&mut cmd, player, &helper, local_data);
             // v5.4 (参考包 community_taunts): 击杀后社区嘲讽 —— 必须排在所有机动/战斗/Layer0/蓄力之后覆写
-            taunt_v54::tick_and_apply(&mut cmd, player, &helper, local_data);
+            if !v55_active {
+                taunt_v54::tick_and_apply(&mut cmd, player, &helper, local_data);
+            }
             cmd
         }
         13..=15 => 'end: {

@@ -87,7 +87,7 @@ pub fn look_at(origin: Vector3, target: Vector3) -> Vector3 {
     Vector3::new(-anglex, angley, 0.)
 }
 
-fn trace_fraction_at_height(
+pub(super) fn trace_fraction_at_height(
     helper: &CUserCmdHelper,
     player: &CPlayer,
     from: Vector3,

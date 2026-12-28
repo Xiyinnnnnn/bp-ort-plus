@@ -2140,11 +2140,23 @@ pub(super) struct KillHint {
     pub pos: [f32; 3],
 }
 
+/// v5.5: gnut `hz:` token — 敌方投掷物 (手雷/电弧/重力星/火焰星/电烟/tick)
+/// 格式 "hz:kind:x:y:z:vx:vy:vz:team"
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct HazardHint {
+    pub kind: u8, // 1 frag / 2 arc(emp) / 3 gravity / 4 firestar(thermite) / 5 electric smoke / 6 tick
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub team: i32,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct ScriptHints {
     pub(super) tokens: Vec<(u8, usize, i32)>,
     pub(super) kills: Vec<KillHint>, // v4.1 token, v5.4 扩成带受害者类型/坐标
     pub(super) smokes: Vec<(f32, f32, f32)>,
+    pub(super) hazards: Vec<HazardHint>, // v5.5: hz token (投掷物)
+
     pub(super) anchors: Vec<(f32, f32, f32)>, // v3.9.1: 预烘焙勾爪锚点 (map_routes_*.json -> gnut 回填)
     pub(super) mapname: String,                // v47: gnut token "mp:<map>" (用来加载 tf2bot_mobility/<map>.txt)
 }
@@ -2172,6 +2184,24 @@ pub(super) fn script_aggro_hints(now: f32) -> ScriptHints {
                     let parts: Vec<&str> = tok.split(':').collect();
                     if parts.len() == 2 && parts[0] == "mp" {
                         sh.mapname = parts[1].to_string();
+                        continue;
+                    }
+                    if parts.len() >= 9 && parts[0] == "hz" {
+                        let hz = HazardHint {
+                            kind: parts[1].parse::<u8>().unwrap_or(0),
+                            pos: [
+                                parts[2].parse::<f32>().unwrap_or(0.),
+                                parts[3].parse::<f32>().unwrap_or(0.),
+                                parts[4].parse::<f32>().unwrap_or(0.),
+                            ],
+                            vel: [
+                                parts[5].parse::<f32>().unwrap_or(0.),
+                                parts[6].parse::<f32>().unwrap_or(0.),
+                                parts[7].parse::<f32>().unwrap_or(0.),
+                            ],
+                            team: parts[8].parse::<i32>().unwrap_or(0),
+                        };
+                        sh.hazards.push(hz);
                         continue;
                     }
                     if parts.len() >= 4 && parts[0] == "sm" {

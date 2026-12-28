@@ -278,6 +278,10 @@ pub(super) struct BotData {
     titan_rodeoed_prev: bool,
     // ---- v5.4 (参考包 community_taunts): 击杀后社区嘲讽状态机 (铁驭+泰坦通用) ----
     pub(super) taunt: crate::bots::cmds::taunt_v54::TauntState,
+    // ---- v5.5+v5.6 (合并包 2026-12-27): 抓钩骑泰坦 / 蹭墙跳 / 北极星找枪线 ----
+    v55_grapple: crate::bots::cmds::grapple_rodeo_v55::GrappleRodeoState,
+    v55_parkour: crate::bots::cmds::wall_parkour_v55::WallParkourState,
+    v56_ns_repo: crate::bots::cmds::northstar_repo_v56::NorthstarRepoState,
 }
 
 #[derive(Debug)]

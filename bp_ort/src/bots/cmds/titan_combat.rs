@@ -33,6 +33,10 @@ use super::titan_v52::{
     assign_titan_squad_role, attacker_eye_pos, compute_titan_role_move_goal,
     safe_rocket_arc_pitch, target_center_pos, TitanSquadRole,
 };
+use super::titan_v53::{
+    decide_purposeful_titan_move, enforce_northstar_railgun_charge, on_titan_battery_stolen,
+    step_reclaim_stolen_battery, KiteReason, ReclaimBatteryPhase,
+};
 use super::basic_combat::{
     dmg_attacker_list, dmg_attackers_of, engage_watchdog, find_closest_battery,
     find_closest_hardpoint, human_aim, rodeo_riders_of, titan_engagement_range,
@@ -192,6 +196,10 @@ pub(super) fn titan_combat(
     let mut pb_suppress = false;
     let mut pb_arc_pitch = 0.0f32;
     let mut boost_active = false; // v5.0.2: 三机 (离子/烈焰/浪人) 由 TrioBoost 接管
+    // v5.3.5: 北极星蓄力覆写要最后一步跑 → 把「有没有视线 / 多远」带出目标分支
+    let mut ns_has_los = false;
+    let mut ns_target_dist = f32::MAX;
+    let mut ns_target_pos: Option<Vector3> = None; // v5.6: 北极星找枪线要目标点
 
     if let Some(((target, target_player), should_shoot)) = target {
         let enemy_is_titan =
@@ -225,6 +233,9 @@ pub(super) fn titan_combat(
 
         // ---- v4.15 (包 v4.5/.1/.2/.3): 泰坦主动战斗 —— 废除 ZERO 罚站 / 门口灌火力 / 事件驱动 ----
         let target_distance = distance(origin, target);
+        ns_has_los = should_shoot;
+        ns_target_dist = target_distance;
+        ns_target_pos = Some(aim_target);
         // v5.3 (参考包 legion_aim_and_no_standoff v5.1): 军团开火锥角 8.5° → 3.6~4.6° 动态 (远/近 + 打铁驭)
         local_data.titan_aim_cone = if own_titan_class == TC::Legion {
             get_legion_aim_tuning(
@@ -456,12 +467,32 @@ pub(super) fn titan_combat(
                 },
             );
             let final_move = if base_out.decision == BaseDecision::CommitFirePrimary {
-                // 横移方向吃 Layer 0 的稳定方向 (1.30s 才翻), 进退仍听 Layer 1
+                // v5.3.5 (参考包 titan_los_break_kite): 横移不再吃定时器, 由「有没有掩体能断线」决定
                 let amp = pb_move[1].abs().clamp(0.35, 0.95);
                 if base_out.allow_primary_fire && should_shoot {
                     pb_suppress = false; // 开火承诺: 有视线就绝不被多敌/拉扯清掉 Attack
                 }
-                [pb_move[0], local_data.titan_base.strafe_dir * amp]
+                let (lb, rb) = kite_cover_flags(helper, player, origin, target);
+                let kite = decide_purposeful_titan_move(
+                    titan_class_str(own_titan_class),
+                    should_shoot,
+                    !enemy_is_titan,
+                    enemy_is_titan,
+                    target_distance,
+                    hp_ratio,
+                    pb_suppress || matches!(own_titan_class, TC::Northstar),
+                    local_data.titan_recent_dmg > 0.14,
+                    lb,
+                    rb,
+                );
+                if kite.reason != KiteReason::PeekOutFire
+                    || kite.move_vec[1].abs() > 0.01
+                    || kite.move_vec[0] < 0.2
+                {
+                    [pb_move[0], kite.move_vec[1]]
+                } else {
+                    [pb_move[0], local_data.titan_base.strafe_dir * amp]
+                }
             } else {
                 // 保命 / 破盾: Layer 0 决定走位, Layer 1 的技能键保留, Attack 由本层门控
                 pb_buttons = (pb_buttons & !(Action::Attack as u32))
@@ -677,12 +708,8 @@ pub(super) fn titan_combat(
             let mut rng = thread_rng();
             let countering = tnow < local_data.titan_counter_until;
 
-            // 北极星蓄力节奏 (保留 v4.1 行为)
-            if matches!(own_titan_class, TC::Northstar) && should_shoot {
-                cmd.buttons &= !(Action::Attack as u32);
-                cmd.buttons |= Action::Attack as u32 * (helper.globals.frameCount % 8 >= 4) as u32;
-                cmd.buttons |= Action::Zoom as u32;
-            }
+            // v5.3.5: 原 v4.1 北极星「frameCount % 8 抖 Attack」脉冲已删
+            // (它把蓄力清零 → 打出去全是 0 蓄力水枪); 现在统一由 tick 末尾 enforce_northstar_railgun_charge 接管
 
             // A) 防御位 OffHand1: 受击 / 反击 / 残血 / 贴脸 → 开
             let threat = local_data.titan_recent_dmg > 0.14
@@ -802,11 +829,13 @@ pub(super) fn titan_combat(
         // ---- v4.5.3: 无直视敌人时泰坦主动推战线 (敌泰坦 > 最近敌铁驭 > 模式目标点) ----
         let mut goal: Option<Vector3> = None;
         let mut d_goal = f32::MAX;
+        let mut goal_is_titan = false;
         if let Some(t) = enemy_titan_iterator(helper, team).next() {
             let mut tv = Vector3::ZERO;
             let tp = unsafe { *t.get_origin(&mut tv) };
             d_goal = distance(origin, tp);
             goal = Some(tp);
+            goal_is_titan = true;
         }
         if goal.is_none() {
             for e in enemy_player_iterator(team, helper) {
@@ -873,14 +902,26 @@ pub(super) fn titan_combat(
                     local_data.last_dodge = now_t;
                 }
             } else {
-                // 已到交战带: 小幅前顶 + 横移架枪不站死
-                if now_t >= local_data.titan_phase_until {
-                    local_data.titan_move_dir =
-                        if local_data.titan_move_dir >= 0.0 { -1.0 } else { 1.0 };
-                    local_data.titan_phase_until = now_t + 1.2;
-                }
-                cmd.move_ = Vector3::new(0.25, local_data.titan_move_dir * 0.85, 0.0);
+                // v5.3.5 (参考包 titan_los_break_kite): 到交战带后按「有目的的拉扯」走, 不再定时器左右摇
+                let (lb, rb) = kite_cover_flags(helper, player, origin, g);
+                let kite = decide_purposeful_titan_move(
+                    titan_class_str(own_titan_class),
+                    false, // 本分支 = 无直视敌人
+                    false,
+                    goal_is_titan,
+                    d_goal,
+                    hp_ratio,
+                    false,
+                    local_data.titan_recent_dmg > 0.14,
+                    lb,
+                    rb,
+                );
+                cmd.move_ =
+                    Vector3::new(kite.move_vec[0].max(0.25), kite.move_vec[1], 0.0);
                 cmd.buttons |= Action::Forward as u32 | Action::Speed as u32;
+                if kite.want_melee {
+                    cmd.buttons |= Action::Melee as u32;
+                }
                 local_data.titan_push_recalc = false;
             }
         } else {
@@ -899,6 +940,116 @@ pub(super) fn titan_combat(
         && get_net_var(player, c"goalState", 124, helper.sv_funcs) == Some(2)
     {
         local_data.next_check = helper.globals.curTime;
+    }
+
+    // ===== v5.6 (参考包 northstar_reposition): 北极星视野被挡 → 横移探头/换枪线 (保蓄力) =====
+    // 放在蓄力覆写之前 (README): 找点位期间 clear_attack + keep Zoom, 露出视野即由下面蓄力块接管
+    if matches!(own_titan_class, TC::Northstar) {
+        crate::bots::cmds::v55_v56_apply::northstar_repo_apply(
+            &mut cmd, player, helper, local_data, origin, ns_target_pos, ns_has_los, hp_ratio,
+        );
+    }
+
+    // ===== v5.3.5 (参考包 northstar_railgun_charge_fix v5.3): 北极星满蓄力硬覆写 =====
+    // 必须排在所有泰坦分支 / Layer0 / 剧本 / 压制层之后 —— 否则 Attack 被别处偷按, 一发打成功耗 0
+    if matches!(own_titan_class, TC::Northstar) {
+        let now_c = helper.globals.curTime;
+        if ns_has_los || now_c < local_data.seen_time + 1.5 {
+            let (charging, fired) = enforce_northstar_railgun_charge(
+                &mut local_data.titan_northstar_charge,
+                now_c,
+                ns_has_los,
+                ns_target_dist,
+                &mut cmd.buttons,
+                Action::Zoom as u32,
+                Action::Attack as u32,
+            );
+            if fired {
+                log_rate_limited("ns-charge", now_c, || {
+                    log::info!(
+                        "TF2BOT northstar charge: 满蓄力放出 dist={:.0} charging={}",
+                        ns_target_dist,
+                        charging
+                    )
+                });
+            }
+        } else {
+            // 没视线又超过 1.5s 没目标 → 松手归零, 免得一路开着镜走路 (疑似也没必要)
+            local_data.titan_northstar_charge.charge_start_t = 0.0;
+        }
+    }
+
+    // ===== v5.3.5 (参考包 titan_reclaim_battery v5.3): 被偷电池后下机捡回 =====
+    {
+        let now_r = helper.globals.curTime;
+        // 引擎没有「电池被拔」事件 → 用骑乘态近似: 敌铁驭贴在 160u 内 = 正在被骑乘, 由真变假即被拔完
+        let mut rodeoed_now = false;
+        for r in rodeo_riders_of(team, now_r) {
+            if let Some(rp) = unsafe { (helper.sv_funcs.get_player_by_index)(r as i32 + 1).as_mut() }
+            {
+                let mut rv = Vector3::ZERO;
+                let rpos = unsafe { *rp.get_origin(&mut rv) };
+                if rp.m_iTeamNum != team && distance(origin, rpos) < 160. {
+                    rodeoed_now = true;
+                    break;
+                }
+            }
+        }
+        if local_data.titan_rodeoed_prev && !rodeoed_now {
+            on_titan_battery_stolen(&mut local_data.titan_reclaim, now_r);
+            log_rate_limited("reclaim-steal", now_r, || {
+                log::info!("TF2BOT reclaim battery: 骑乘结束 → 疑似电池被拔");
+            });
+        }
+        local_data.titan_rodeoed_prev = rodeoed_now;
+
+        let phase_active = local_data.titan_reclaim.phase != ReclaimBatteryPhase::Idle;
+        if phase_active || rodeoed_now {
+            let bat = find_closest_battery(origin, helper, local_data)
+                .map(|p| ([p.x, p.y, p.z], distance(origin, p)));
+            let mut enemy_pilot_d = f32::MAX;
+            for e in enemy_player_iterator(team, helper) {
+                if unsafe { (helper.sv_funcs.is_titan)(nudge_type::<&CBaseEntity>(e)) } {
+                    continue;
+                }
+                let mut ev = Vector3::ZERO;
+                let ep = unsafe { *e.get_origin(&mut ev) };
+                enemy_pilot_d = enemy_pilot_d.min(distance(origin, ep));
+            }
+            let mut enemy_titan_d = f32::MAX;
+            for t in enemy_titan_iterator(helper, team) {
+                let mut tv = Vector3::ZERO;
+                let tp = unsafe { *t.get_origin(&mut tv) };
+                enemy_titan_d = enemy_titan_d.min(distance(origin, tp));
+            }
+            let out = step_reclaim_stolen_battery(
+                &mut local_data.titan_reclaim,
+                now_r,
+                true,                 // 本函数只在泰坦内跑
+                hp_ratio < 0.28,      // is_doomed
+                1.0,                  // 铁驭血量: 还没下机, 拿不到 → 当安全
+                false,                // 下机前手里没电池
+                bat,
+                enemy_pilot_d,
+                enemy_titan_d,
+                [origin.x, origin.y, origin.z],
+            );
+            if out.want_disembark {
+                cmd.buttons |= Action::Use as u32; // 下机 (铁驭跑腿由 battery_run_pilot 接管)
+                local_data.battery_run_until = now_r + 6.0;
+                log_rate_limited("reclaim-go", now_r, || {
+                    log::info!(
+                        "TF2BOT reclaim battery: 下机捡回 phase={:?} guard={} (引擎无 Guard Mode API, 只记意图)",
+                        out.phase,
+                        out.set_titan_guard_mode
+                    )
+                });
+            }
+            if let Some(g) = out.pilot_goal {
+                local_data.target_pos = Vector3::new(g[0], g[1], g[2]);
+            }
+            let _ = out.want_embark_back;
+        }
     }
 
     // v4.18 (参考包 v4.7): 泰坦防卡墙角面壁 (3 射线净空 + 低速受阻 → 倒半步 + 朝开阔侧脱离)
@@ -1157,9 +1308,11 @@ fn log_rate_limited(tag: &str, now: f32, f: impl FnOnce()) {
     static NS_MS: AtomicI32 = AtomicI32::new(-100000);
     static AS_MS: AtomicI32 = AtomicI32::new(-100000);
     static AG_MS: AtomicI32 = AtomicI32::new(-100000);
+    static CE_MS: AtomicI32 = AtomicI32::new(-100000);
     let slot = match tag {
         "no-standoff" => &NS_MS,
         "anti-static" => &AS_MS,
+        "corner-escape" => &CE_MS,
         _ => &AG_MS,
     };
     let ms = (now * 1000.0) as i32;
@@ -1222,9 +1375,13 @@ fn titan_frontline_hold(class: TC) -> f32 {
     }
 }
 
-/// v4.18 (参考包 v4.7 `titan_anti_facewall_v4.7.rs`): 泰坦防面壁
-/// 触发: 前推意图 + (实际水平速度 < 45u/s 持续 0.55s 或 正前 135u 射线被挡)
-/// 动作: 先倒退 0.55s 拉开, 再朝射线更开阔的一侧斜推 0.70s
+/// v4.18 (参考包 v4.7 `titan_anti_facewall_v4.7.rs`) + v5.3.2 (参考包 v5.2.1 墙角脱困/门口拉扯)
+/// 泰坦防卡墙角 / 防面壁
+/// v5.2.1 改法: 不再只探正前方 —— 前/后/左/右 4 条 280u 水平射线 (胸口高度 +110u)。
+///  1) V 型墙角口袋: 任意两个相邻方向 < 155u → 立刻输出朝最开阔方向的脱困向量 (0.95s 优先, 外层不覆盖)
+///  2) 侧移方向撞墙 (<150u 且另一侧开阔 40u 以上) → 立刻翻转横移方向, 不把自己往墙里挤
+///  3) 后退将撞背墙 (<145u) → 改纯横向拉扯, 不顶死在背墙上
+///  4) 原有路径保留: 前推意图 + (低速受阻 / 正前被挡) → 倒半步再朝开阔侧脱离
 fn titan_anti_facewall(
     cmd: &mut CUserCmd,
     local_data: &mut BotData,
@@ -1234,6 +1391,100 @@ fn titan_anti_facewall(
 ) {
     let now = helper.globals.curTime;
 
+    const PROBE_LEN: f32 = 280.0; // v5.2.1 建议 280u (老版 135u 只看贴脸)
+    const CORNER_TIGHT: f32 = 155.0; // 墙角口袋判据
+    const STRAFE_WALL: f32 = 150.0; // 侧墙判据
+    const BACK_WALL: f32 = 145.0; // 背墙判据
+    const CHEST_Z: f32 = 110.0; // 泰坦胸口高度
+
+    let eye = origin + Vector3::new(0.0, 0.0, CHEST_Z);
+    let yaw = cmd.world_view_angles.y.to_radians();
+    let pptr: *mut CPlayer = player;
+    // view_rate 返回 0..1 的净空比例 → 乘射线长即得墙距
+    let probe = |deg: f32| -> f32 {
+        let a = yaw + deg.to_radians();
+        let end = eye + Vector3::new(a.cos() * PROBE_LEN, a.sin() * PROBE_LEN, 0.0);
+        view_rate(helper, eye, end, pptr, false).0 * PROBE_LEN
+    };
+    let front_d = probe(0.0);
+    let left_d = probe(-90.0);
+    let right_d = probe(90.0);
+    let back_d = probe(180.0);
+
+    // 1) 正在执行脱困向量 (参考包 `now < g.escape_until` 分支)
+    if now < local_data.titan_corner_escape_until {
+        let m = local_data.titan_corner_escape_move;
+        cmd.move_ = Vector3::new(m[0], m[1], 0.0);
+        cmd.buttons &= !(Action::Walk as u32);
+        if m[0] >= 0.0 {
+            cmd.buttons &= !(Action::Back as u32);
+            cmd.buttons |= Action::Forward as u32;
+        } else {
+            cmd.buttons &= !(Action::Forward as u32);
+            cmd.buttons |= Action::Back as u32;
+        }
+        cmd.buttons |= Action::Speed as u32;
+        return;
+    }
+
+    // 2) V 型墙角口袋: 相邻两方向同时 < 155u → 朝最开阔的对角推出去 (门口/大道)
+    let in_fl = front_d < CORNER_TIGHT && left_d < CORNER_TIGHT;
+    let in_fr = front_d < CORNER_TIGHT && right_d < CORNER_TIGHT;
+    let in_bl = back_d < CORNER_TIGHT && left_d < CORNER_TIGHT;
+    let in_br = back_d < CORNER_TIGHT && right_d < CORNER_TIGHT;
+    if in_fl || in_fr || in_bl || in_br {
+        let push_fwd = if front_d >= back_d { 0.85 } else { -0.85 };
+        let push_side = if right_d >= left_d { 0.90 } else { -0.90 };
+        local_data.titan_corner_strafe_dir = if right_d >= left_d { 1.0 } else { -1.0 };
+        local_data.titan_corner_escape_move = [push_fwd, push_side];
+        local_data.titan_corner_escape_until = now + 0.95;
+        local_data.titan_facewall_side = local_data.titan_corner_strafe_dir;
+        local_data.titan_facewall_until = 0.0; // 口袋脱困优先, 别跟老的倒半步状态打架
+        local_data.titan_stuck_since = 0.0;
+        local_data.should_recalculate_path = true;
+        cmd.move_ = Vector3::new(push_fwd, push_side, 0.0);
+        cmd.buttons &= !(Action::Walk as u32);
+        if push_fwd >= 0.0 {
+            cmd.buttons &= !(Action::Back as u32);
+            cmd.buttons |= Action::Forward as u32;
+        } else {
+            cmd.buttons &= !(Action::Forward as u32);
+            cmd.buttons |= Action::Back as u32;
+        }
+        cmd.buttons |= Action::Speed as u32;
+        log_rate_limited("corner-escape", now, || {
+            log::info!(
+                "TF2BOT corner escape: f={:.0} b={:.0} l={:.0} r={:.0} push=({:.2},{:.2})",
+                front_d,
+                back_d,
+                left_d,
+                right_d,
+                push_fwd,
+                push_side
+            );
+        });
+        return;
+    }
+
+    // 3) 侧移撞墙 → 立刻翻到开阔侧 (干净的门口左右拉扯)
+    if local_data.titan_corner_strafe_dir == 0.0 {
+        local_data.titan_corner_strafe_dir = 1.0;
+    }
+    if cmd.move_.y < -0.2 && left_d < STRAFE_WALL && right_d > left_d + 40.0 {
+        local_data.titan_corner_strafe_dir = 1.0;
+        cmd.move_.y = cmd.move_.y.abs().max(0.75);
+    } else if cmd.move_.y > 0.2 && right_d < STRAFE_WALL && left_d > right_d + 40.0 {
+        local_data.titan_corner_strafe_dir = -1.0;
+        cmd.move_.y = -(cmd.move_.y.abs().max(0.75));
+    }
+
+    // 4) 后退即将撞墙 → 改纯横向拉扯
+    if cmd.move_.x < -0.2 && back_d < BACK_WALL {
+        cmd.move_.x = 0.10;
+        cmd.move_.y = if right_d >= left_d { 0.92 } else { -0.92 };
+    }
+
+    // 5) 老路径 (v4.18): 正在倒半步脱离
     if now < local_data.titan_facewall_until {
         if local_data.titan_facewall_until - now > 0.70 {
             cmd.move_ = Vector3::new(-0.85, local_data.titan_facewall_side * 0.45, 0.0);
@@ -1256,25 +1507,14 @@ fn titan_anti_facewall(
     let vel = get_velocity_vector(helper, player, &mut vv);
     let spd = (vel.x * vel.x + vel.y * vel.y).sqrt();
 
-    let yaw = cmd.world_view_angles.y.to_radians();
-    let pptr: *mut CPlayer = player;
-    let probe = move |deg: f32| -> f32 {
-        let a = yaw + deg.to_radians();
-        let end = origin + Vector3::new(a.cos() * 135.0, a.sin() * 135.0, 0.0);
-        view_rate(helper, origin, end, pptr, false).0
-    };
-    let f_front = probe(0.0);
-    let f_left = probe(-42.0);
-    let f_right = probe(42.0);
-
     let stalled = spd < 45.0;
-    let face_blocked = f_front < 0.90;
+    let face_blocked = front_d < 121.5; // 等价老版 135u 射线 fraction < 0.90
     if stalled || face_blocked {
         if local_data.titan_stuck_since <= 0.0 {
             local_data.titan_stuck_since = now;
         }
         if now - local_data.titan_stuck_since >= 0.55 {
-            local_data.titan_facewall_side = if f_left >= f_right { -1.0 } else { 1.0 };
+            local_data.titan_facewall_side = if left_d >= right_d { -1.0 } else { 1.0 };
             local_data.titan_facewall_until = now + 1.25;
             local_data.titan_stuck_since = 0.0;
             local_data.should_recalculate_path = true;
@@ -1282,4 +1522,32 @@ fn titan_anti_facewall(
     } else {
         local_data.titan_stuck_since = 0.0;
     }
+}
+
+/// v5.3.5 (参考包 titan_los_break_kite): 左右各横移 120u 后, 敌人射线还打不打得到 (false=能断线)
+/// 高度取泰坦躯干 95u; trace 小于 0.95 = 被墙/柱/门框挡掉
+const TITAN_COVER_PROBE_DIST: f32 = 120.0;
+const TITAN_COVER_PROBE_H: f32 = 95.0;
+fn kite_cover_flags(
+    helper: &CUserCmdHelper,
+    player: &CPlayer,
+    origin: Vector3,
+    target: Vector3,
+) -> (bool, bool) {
+    let mut dx = target.x - origin.x;
+    let mut dy = target.y - origin.y;
+    let l = (dx * dx + dy * dy).sqrt();
+    if l < 1.0 {
+        return (false, false);
+    }
+    dx /= l;
+    dy /= l;
+    // CUserCmd 的 move_.y 正 = 右; 世界侧向量 (-dy, dx) 是左
+    let lx = -dy * TITAN_COVER_PROBE_DIST;
+    let ly = dx * TITAN_COVER_PROBE_DIST;
+    let probe_l = Vector3::new(origin.x + lx, origin.y + ly, origin.z);
+    let probe_r = Vector3::new(origin.x - lx, origin.y - ly, origin.z);
+    let f_l = trace_fraction_at_height(helper, player, target, probe_l, TITAN_COVER_PROBE_H);
+    let f_r = trace_fraction_at_height(helper, player, target, probe_r, TITAN_COVER_PROBE_H);
+    (f_l < 0.95, f_r < 0.95)
 }
