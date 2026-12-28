@@ -13,7 +13,7 @@ use shared::{
 use crate::{
     bindings::{Action, CUserCmd},
     navmesh::metrics as nav_metrics,
-    utils::{get_ents_by_class_name, get_net_var},
+    utils::{get_ents_by_class_name, get_net_var, get_weaponx_name, lookup_ent},
 };
 
 use super::titan_playbooks::{PbIn, step_playbook};
@@ -1081,9 +1081,21 @@ pub(super) fn titan_combat(
 
     // ===== v5.7 完整合并包 (参考包 bp_ort_v5.7_complete + v5.7.2): 泰坦侧统一结算 =====
     // 必须排在 anti_facewall / engage_watchdog 之后 —— 核爆逃生与留烟反骑乘的走位不许被它们覆写
-    crate::bots::cmds::v57_apply::titan_tick_and_apply(
+    let v57_t_active = crate::bots::cmds::v57_apply::titan_tick_and_apply(
         &mut cmd, player, helper, local_data, v57_ctx,
     );
+
+    // ===== v5.8.1 泰坦换线偏航 (参考包 pick_titan_safe_lane) =====
+    // v5.7 任一层接管 (核爆逃生/雷烟/留烟/团队配合) 时让位, 不稀释它们的走位
+    if !v57_t_active {
+        crate::bots::cmds::v58_apply::titan_lane_steer(
+            &mut cmd,
+            origin,
+            team,
+            get_player_index(player),
+            helper.globals.curTime,
+        );
+    }
 
     cmd.camera_angles = cmd.world_view_angles;
     cmd
@@ -1116,6 +1128,8 @@ fn titan_fallback_target<'a>(
     let riders = rodeo_riders_of(team, now);
     let ally_tank_pos = nearest_ally_titan_pos(origin, team, my_idx, helper);
 
+    // v5.8.1: 持反泰坦武器 / 正在骑乘的铁驭 player_index 集合
+    let mut at_or_rodeo: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut cands: Vec<ThreatCandidate> = Vec::new();
     let mut ents: Vec<(*mut CPlayer, Vector3, bool)> = Vec::new();
 
@@ -1140,6 +1154,23 @@ fn titan_fallback_target<'a>(
         } else {
             ThreatEntityKind::EnemyPilot
         };
+        // v5.8.1 泰坦护栏: 骑乘 / 持反泰坦武器 的铁驭才算「近距离真威胁」
+        if riders.contains(&idx) {
+            at_or_rodeo.insert(idx);
+        } else if !is_t && d <= 1400.0 {
+            if let Some(we) = lookup_ent(p.m_inventory.activeWeapon, helper.sv_funcs)
+                && let Some(wn) = get_weaponx_name(we, helper.sv_funcs)
+                && matches!(
+                    wn,
+                    "mp_weapon_arc_launcher"
+                        | "mp_weapon_charge_rifle"
+                        | "mp_weapon_rocket_launcher"
+                        | "mp_weapon_defender"
+                )
+            {
+                at_or_rodeo.insert(idx);
+            }
+        }
         let hp_ratio = (p.m_iHealth as f32 / p.m_iMaxHealth.max(1) as f32).clamp(0.0, 1.0);
         let eclass = get_player_titan_class(p).unwrap_or_default();
         // 近似: 无逐敌伤害量化 API → 2s 内攻击者表 (最近攻击者 0.5 / 其他 0.3)
@@ -1269,6 +1300,7 @@ fn titan_fallback_target<'a>(
             // 近似: 主 T 附近 focus 目标 = 队友正在打的 (引擎无「队友是否在攻击」API)
             ally_engaging: focus_idx == Some(c.idx),
             hp_ratio: 1.0,
+            is_at_or_rodeo: at_or_rodeo.contains(&c.idx),
         })
         .collect();
     let v58_bonus = super::v58_apply::titan_planner_bonus(team, my_idx, now, &v58_items);

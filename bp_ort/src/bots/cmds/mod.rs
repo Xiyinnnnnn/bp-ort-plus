@@ -43,6 +43,7 @@ pub(super) mod v57_apply;
 pub(super) mod aggro_lane_v58;
 pub(super) mod killfeed_v58;
 pub(super) mod v58_apply;
+pub(super) mod titan_killfeed_adapter_v581; // v5.8.1: 泰坦轻量化接入战报系统
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);

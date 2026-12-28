@@ -11,6 +11,10 @@
 //   3. 换线: 当前路线阵亡热度 >= 1.65 时, 前进中给本地移动向量叠一层横向推力 (gain 0.55)
 //   4. 判活串: TF2BOT v5.8 kf: / TF2BOT v5.8 lane: / TF2BOT v5.8 aggro:
 //
+// v5.8.1 (参考包 bp_ort_v5.8.1_titan_killfeed_adapter_2026-12-28):
+//   泰坦侧改走 `titan_killfeed_adapter_v581` —— 远处普通铁驭清零战报加分 (不丢正面战线) +
+//   泰坦也吃 `pick_titan_safe_lane` 换线偏航 (判活串 TF2BOT v5.8.1 titan_lane:)
+//
 // 近似口径见 taskbook/TF2Bot-v5.8战报感知与全局仇恨脑v1.0.md
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 use std::collections::HashMap;
@@ -24,6 +28,9 @@ use crate::bindings::CUserCmd;
 use super::aggro_lane_v58::{choose_adaptive_attack_lane, pick_best_aggro_target, CandidateTarget};
 use super::basic_combat::{map_bbox, script_aggro_hints};
 use super::killfeed_v58::{EntityId, KillFeedEvent, KillfeedTracker, LaneId};
+use super::titan_killfeed_adapter_v581::{
+    pick_titan_aggro_with_killfeed, pick_titan_safe_lane, TitanCandidateExtra,
+};
 
 /// v5.8 目标候选 (caller 填, 引擎能观测到的量)
 pub(super) struct V58Cand {
@@ -36,6 +43,8 @@ pub(super) struct V58Cand {
     pub attacking_me: bool,
     pub ally_engaging: bool,
     pub hp_ratio: f32,
+    /// v5.8.1 泰坦护栏: 该铁驭是否拿着反泰坦武器 / 正在骑乘偷电池 (铁驭路径恒 false)
+    pub is_at_or_rodeo: bool,
 }
 
 struct V58Global {
@@ -301,6 +310,33 @@ pub(super) fn log_aggro(
     );
 }
 
+/// v5.8.1: 横向推力核心 (铁驭/泰坦共用) —— 往 `best` 带的中心偏 (gain 0.55, 保持模长)
+/// 只在推进时由调用方放行; 世界换算 fwd=(cos,sin) right=(sin,-cos) 与 apply_move_local 同源
+fn steer_to_lane(cmd: &mut CUserCmd, my_u: f32, axis: [f32; 2], best: LaneId) -> bool {
+    let delta = lane_center_u(best, my_u) - my_u;
+    let s = if delta >= 0.0 { 1.0f32 } else { -1.0f32 };
+    let yaw = cmd.world_view_angles.y.to_radians();
+    let (sy, cy) = yaw.sin_cos();
+    let wf = axis[0] * cy + axis[1] * sy; // 横向轴 · 前
+    let wr = axis[0] * sy - axis[1] * cy; // 横向轴 · 右
+
+    let (f, r) = (cmd.move_.x, cmd.move_.y);
+    let mag = (f * f + r * r).sqrt();
+    if mag < 1e-3 {
+        return false;
+    }
+    let gain = 0.55f32;
+    let nf = f + gain * mag * s * wf;
+    let nr = r + gain * mag * s * wr;
+    let nmag = (nf * nf + nr * nr).sqrt();
+    if nmag < 1e-3 {
+        return false;
+    }
+    cmd.move_.x = nf / nmag * mag;
+    cmd.move_.y = nr / nmag * mag;
+    true
+}
+
 /// 铁驭换线偏航: 当前路线阵亡热度 >= 1.65 → 前进中往风险最低的路线叠横向推力
 /// (只在 cmd.move_.x > 0.3 时生效, 保持原移动向量模长, 不碰寻路/视角)
 pub(super) fn pilot_lane_steer(
@@ -340,28 +376,9 @@ pub(super) fn pilot_lane_steer(
         return;
     }
 
-    let delta = lane_center_u(best, my_u) - my_u;
-    let s = if delta >= 0.0 { 1.0f32 } else { -1.0f32 };
-    // 世界: fwd=(cos,sin) right=(sin,-cos) (与 apply_move_local 同一套换算)
-    let yaw = cmd.world_view_angles.y.to_radians();
-    let (sy, cy) = yaw.sin_cos();
-    let wf = axis[0] * cy + axis[1] * sy; // 横向轴 · 前
-    let wr = axis[0] * sy - axis[1] * cy; // 横向轴 · 右
-
-    let (f, r) = (cmd.move_.x, cmd.move_.y);
-    let mag = (f * f + r * r).sqrt();
-    if mag < 1e-3 {
+    if !steer_to_lane(cmd, my_u, axis, best) {
         return;
     }
-    let gain = 0.55f32;
-    let nf = f + gain * mag * s * wf;
-    let nr = r + gain * mag * s * wr;
-    let nmag = (nf * nf + nr * nr).sqrt();
-    if nmag < 1e-3 {
-        return;
-    }
-    cmd.move_.x = nf / nmag * mag;
-    cmd.move_.y = nr / nmag * mag;
 
     if (now - g.lane_log_t).abs() >= 1.5 {
         g.lane_log_t = now;
@@ -377,14 +394,119 @@ pub(super) fn pilot_lane_steer(
     }
 }
 
-/// 泰坦侧只做「战报记忆 + 目标倾斜」, 不做换线偏航 (泰坦位移由 titan_combat 角色层接管)
+/// v5.8.1 泰坦换线: 走参考包 `pick_titan_safe_lane` (当前主路友军泰坦连死 risk>=1.9 → 绕开连杀王主路)
+/// 与铁驭同一套横向推力核心, 只在推进 (cmd.move_.x > 0.3) 时生效
+pub(super) fn titan_lane_steer(
+    cmd: &mut CUserCmd,
+    origin: Vector3,
+    team: i32,
+    my_idx: usize,
+    now: f32,
+) {
+    if cmd.move_.x <= 0.3 {
+        return;
+    }
+    update(now);
+    let hints = script_aggro_hints(now);
+    let mapname = hints.mapname;
+    let pos = [origin.x, origin.y, origin.z];
+    let Some((my_u, axis, _half)) = lateral_u(pos, &mapname) else {
+        return;
+    };
+    let cur = lane_of_pos(pos, &mapname);
+
+    let mut g = global().lock();
+    let Some(tr) = g.trackers.get(&team) else {
+        return;
+    };
+    let me = EntityId(my_idx as u32);
+    let risk = tr.lane_risk(me, cur);
+    let best = pick_titan_safe_lane(me, cur, tr);
+    if best == cur {
+        return;
+    }
+    if !steer_to_lane(cmd, my_u, axis, best) {
+        return;
+    }
+    if (now - g.lane_log_t).abs() >= 1.5 {
+        g.lane_log_t = now;
+        log::info!(
+            "TF2BOT v5.8.1 titan_lane: bot={} cur={} risk={:.2} -> best={} u={:.2}",
+            my_idx,
+            lane_name(cur),
+            risk,
+            lane_name(best),
+            my_u
+        );
+    }
+}
+
+/// v5.8.1 泰坦侧目标倾斜: 走参考包 `pick_titan_aggro_with_killfeed` 适配器
+/// (敌方泰坦/近距离反泰坦·骑乘铁驭才吃满加分; 远处普通铁驭不给战报倾斜 → 不丢正面战线)
 pub(super) fn titan_planner_bonus(
     team: i32,
     my_idx: usize,
     now: f32,
     cands: &[V58Cand],
 ) -> Option<(usize, f32)> {
-    let (idx, bonus, flags) = planner_bonus(team, my_idx, true, now, cands)?;
-    log_aggro("titan", my_idx, idx, bonus, flags, now);
-    Some((idx, bonus))
+    if cands.is_empty() {
+        return None;
+    }
+    update(now);
+    let tgt;
+    let bonus;
+    let flags;
+    {
+        let mut g = global().lock();
+        let tr = g
+            .trackers
+            .entry(team)
+            .or_insert_with(|| KillfeedTracker::new(team));
+        let extras: Vec<TitanCandidateExtra> = cands
+            .iter()
+            .map(|c| TitanCandidateExtra {
+                base: CandidateTarget {
+                    id: EntityId(c.idx as u32),
+                    is_titan: c.is_titan,
+                    is_pilot: c.is_pilot,
+                    is_grunt: c.is_grunt,
+                    dist: c.dist,
+                    has_los: c.has_los,
+                    actively_attacking_me: c.attacking_me,
+                    ally_engaging_target: c.ally_engaging,
+                    hp_ratio: c.hp_ratio,
+                },
+                is_at_or_rodeo_pilot: c.is_at_or_rodeo,
+            })
+            .collect();
+        let d = pick_titan_aggro_with_killfeed(now, EntityId(my_idx as u32), tr, &extras)?;
+        tgt = d.target_id.0 as usize;
+        // README 护栏「远处 (>1100u) 普通捞兵铁驭直接清零制裁/复仇加分」
+        if let Some(c) = cands.iter().find(|c| c.idx == tgt) {
+            if c.is_pilot && !c.is_at_or_rodeo && c.dist > 1100.0 && !c.attacking_me {
+                return None;
+            }
+        }
+        let mut f = 0u8;
+        let mut b = 0.0f32;
+        if d.is_bounty_hunt {
+            f |= 1;
+            b += 26.0;
+        }
+        if d.is_revenge {
+            f |= 2;
+            b += 20.0;
+        }
+        if d.is_coop_assist {
+            f |= 4;
+            b += 16.0;
+        }
+        if b <= 0.0 {
+            return None;
+        }
+        flags = f;
+        bonus = b;
+    }
+    log_aggro("titan", my_idx, tgt, bonus, flags, now);
+    Some((tgt, bonus))
 }

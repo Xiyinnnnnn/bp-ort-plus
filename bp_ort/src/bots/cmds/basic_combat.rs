@@ -2015,6 +2015,7 @@ fn aggro_pick_target<'a>(
                 now < until && owner as usize != my_index
             },
             hp_ratio: (hp as f32 / t.m_iMaxHealth.max(1) as f32).clamp(0., 1.),
+            is_at_or_rodeo: false, // v5.8.1: 泰坦护栏字段, 铁驭路径不用
         });
 
         candidates.push((score, tidx, t));
