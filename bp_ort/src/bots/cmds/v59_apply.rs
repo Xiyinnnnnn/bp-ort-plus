@@ -80,6 +80,16 @@ struct V59Bot {
     last_att_pos: Option<[f32; 3]>,
     last_attacker: usize,
     last_log_t: f32,
+    // ---- 铁驭听声预瞄 (无视野时朝声源架枪) 的一次性「瞥一眼」状态 ----
+    glance_armed: bool,
+    glance_now: f32,
+    glance_dur: f32,
+    glance_until: f32,
+    glance_yaw0: f32,
+    glance_pitch0: f32,
+    glance_span_yaw: f32,
+    glance_span_pitch: f32,
+    glance_target_yaw: f32,
 }
 
 impl V59Bot {
@@ -99,6 +109,15 @@ impl V59Bot {
             last_att_pos: None,
             last_attacker: 0,
             last_log_t: -999.0,
+            glance_armed: true,
+            glance_now: 0.0,
+            glance_dur: 0.0,
+            glance_until: -999.0,
+            glance_yaw0: 0.0,
+            glance_pitch0: 0.0,
+            glance_span_yaw: 0.0,
+            glance_span_pitch: 0.0,
+            glance_target_yaw: 999.0,
         }
     }
 }
@@ -348,7 +367,74 @@ fn log_v59(b: &mut V59Bot, now: f32, f: impl FnOnce()) {
 }
 
 // ===================== 铁驭侧 =====================
-/// 返回 true = 本 tick v5.9 铁驭受击反应激活 (调用方据此取消 taunt)
+/// v5.9 铁驭听声预瞄 (无视野时朝声源提前架枪)
+///
+/// 为什么接管既有 v5.1.1 听声回头: 那版太钝 —— 延迟 0.50~1.15s + 掷概率(30~70%)不理 +
+/// 冷却 1.2~2.6s + 转向 90~200°/s。本层参数全来自参考模块:
+///   可听半径 420~1450 (消音 ×0.45) / 延迟 0.16~0.30s / 方向误差 ±7°~±16° / 按 priority 衰减排序
+/// 拟人化照旧保留: 缓入缓出转头 + 只朝「大概那边」+ 一次声音只瞥一眼 (方向变 >22° 才重新瞥)
+fn iron_preaim_tick(
+    cmd: &mut CUserCmd,
+    local_data: &mut BotData,
+    b: &mut V59Bot,
+    now: f32,
+    self_pos: [f32; 3],
+    has_visual: bool,
+) -> bool {
+    let preaim = b.audio.query_preaim(now, self_pos, has_visual);
+    let cur_yaw = cmd.world_view_angles.y;
+    let cur_pitch = cmd.world_view_angles.x;
+
+    if !preaim.active {
+        // 声音记忆过期 → 允许下一次再来一眼
+        b.glance_armed = true;
+        return false;
+    }
+
+    let new_dir = wrap_yaw_d(preaim.target_yaw - b.glance_target_yaw).abs() > 22.0;
+    if b.glance_armed && new_dir && now >= b.glance_now {
+        let rate = if preaim.high_alert { 280.0 } else { 200.0 };
+        let span_yaw = wrap_yaw_d(preaim.target_yaw - cur_yaw);
+        let span_pitch = (preaim.target_pitch - cur_pitch).clamp(-40.0, 40.0);
+        let dist_deg = span_yaw.abs().max(span_pitch.abs() * 1.4);
+        let dur = (dist_deg / rate).clamp(0.16, 0.55);
+        b.glance_armed = false;
+        b.glance_now = now;
+        b.glance_dur = dur;
+        b.glance_until = now + dur + 0.28; // 瞥完停 0.28s
+        b.glance_yaw0 = cur_yaw;
+        b.glance_pitch0 = cur_pitch;
+        b.glance_span_yaw = span_yaw;
+        b.glance_span_pitch = span_pitch;
+        b.glance_target_yaw = preaim.target_yaw;
+    }
+    if now >= b.glance_until {
+        return false;
+    }
+
+    // 参考模块的 ready_at 已含 0.16~0.30s 反应延迟 → 这里直接缓入缓出转过去
+    let u = ((now - b.glance_now) / b.glance_dur.max(0.05)).clamp(0.0, 1.0);
+    let e = u * u * (3.0 - 2.0 * u);
+    let yaw = wrap_yaw_d(b.glance_yaw0 + b.glance_span_yaw * e);
+    let pitch = (b.glance_pitch0 + b.glance_span_pitch * e).clamp(-45.0, 45.0);
+    cmd.world_view_angles.y = yaw;
+    cmd.world_view_angles.x = pitch;
+    cmd.world_view_angles.z = 0.0;
+    cmd.camera_angles = cmd.world_view_angles;
+    // 写回 aim_cur: 瞥完由 human_aim 从「瞥到的那边」缓速转回, 不 1 帧弹回 (v5.1.1 的抽帧坑)
+    local_data.aim_cur = Vector3::new(pitch, yaw, 0.0);
+    // 压住既有 v5.1.1 听声回头 (它慢), 免得两层抢镜头
+    local_data.sound_until = local_data.sound_until.min(now);
+    local_data.sound_cool_until = now + 0.35;
+    // 听到很近的枪声/换弹 → 短时静音慢摸过去 (参考模块 walk_quietly)
+    if preaim.walk_quietly && cmd.move_.x > 0.2 {
+        cmd.buttons &= !(Action::Speed as u32);
+        cmd.buttons |= Action::Walk as u32;
+    }
+    true
+}
+
+/// 返回 true = 本 tick v5.9 铁驭层激活 (受击反应 或 听声预瞄 任一)
 pub(super) fn iron_tick_and_apply_v59(
     cmd: &mut CUserCmd,
     player: &mut CPlayer,
@@ -362,10 +448,13 @@ pub(super) fn iron_tick_and_apply_v59(
     let now = helper.globals.curTime;
     let mut vv = Vector3::ZERO;
     let origin = unsafe { *player.get_origin(&mut vv) };
+    let team = player.m_iTeamNum;
     let my_idx = get_player_index(player);
     let hp = player.m_iHealth;
     let hp_ratio = (hp as f32 / player.m_iMaxHealth.max(1) as f32).clamp(0.0, 1.0);
     let cur_yaw = cmd.world_view_angles.y;
+    let self_pos = [origin.x, origin.y, origin.z];
+    let smokes = script_aggro_hints(now).smokes;
 
     let mut g = global().lock();
     let b = g
@@ -374,9 +463,11 @@ pub(super) fn iron_tick_and_apply_v59(
         .or_insert_with(|| V59Bot::new(my_idx as u64 * 7919 + 13));
     b.is_titan = false;
 
-    // 铁驭侧只吃受击 (听声回头由既有 v5.1.1 负责, 见文件头注释)
+    // 1. 喂事件: 听声 (铁驭也听) + 受击
+    feed_sounds(b, now, self_pos, team, helper, &smokes);
     feed_hits(b, now, my_idx, hp, helper);
 
+    // 2. 受击反应 (0.85s 窗口): 扭身横移 / 跳 / 蹲抖 / 残血撤掩体 / 战术技能
     let att_pos = if now - b.last_dmg_t <= ATTACKER_FRESH {
         b.last_att_pos
     } else {
@@ -392,7 +483,7 @@ pub(super) fn iron_tick_and_apply_v59(
     let out = b.hit.tick(HitReactCtx {
         now,
         is_titan: false,
-        self_pos: [origin.x, origin.y, origin.z],
+        self_pos,
         self_hp_ratio: hp_ratio,
         current_yaw: cur_yaw,
         dash_ready: false, // 铁驭没有 Dash
@@ -400,54 +491,63 @@ pub(super) fn iron_tick_and_apply_v59(
         // 引擎没有掩体求解器 → 参考模块自己走「斜后拉脱战」兜底
         nearest_cover_dir: None,
     });
-    if !out.active {
-        return false;
-    }
 
+    let mut hit_active = false;
     let mut jumped = false;
     let mut crouched = false;
     let mut tact = false;
-    if let Some(m) = out.move_xy {
-        apply_evade_local(cmd, m, out.prefer_evade_over_duel);
+    if out.active {
+        hit_active = true;
+        if let Some(m) = out.move_xy {
+            apply_evade_local(cmd, m, out.prefer_evade_over_duel);
+        }
+        if out.trigger_jump {
+            cmd.buttons |= Action::Jump as u32;
+            cmd.move_.z = 1.0;
+            jumped = true;
+        }
+        if out.trigger_crouch_dip {
+            // 蹲一下破对面跟枪 (参考模块自带 0.18~0.42s 窗口, 出窗即不再给 Duck)
+            cmd.buttons |= Action::Duck as u32;
+            crouched = true;
+        }
+        if out.request_escape_tactical && now >= local_data.ability_next {
+            // 战术技能槽 (兴奋剂/相位) — 与 v5.7 同一键位, ability_next 避免连按
+            cmd.buttons |= Action::OffHand1 as u32;
+            local_data.ability_next = now + 6.0;
+            tact = true;
+        }
     }
-    if out.trigger_jump {
-        cmd.buttons |= Action::Jump as u32;
-        cmd.move_.z = 1.0;
-        jumped = true;
-    }
-    if out.trigger_crouch_dip {
-        // 蹲一下破对面跟枪 (参考模块自带 0.18~0.42s 窗口, 出窗即不再给 Duck)
-        cmd.buttons |= Action::Duck as u32;
-        crouched = true;
-    }
-    if out.request_escape_tactical && now >= local_data.ability_next {
-        // 战术技能槽 (兴奋剂/相位) — 与 v5.7 同一键位, ability_next 避免连按
-        cmd.buttons |= Action::OffHand1 as u32;
-        local_data.ability_next = now + 6.0;
-        tact = true;
-    }
-    // 铁驭瞄准一律交给 v4.6 受击急转 / v5.1.1 听声回头 / human_aim (desired_yaw 丢弃)
-    local_data.taunt.cancel();
+    // 铁驭瞄准一律交给 v4.6 受击急转 / human_aim (desired_yaw 丢弃)
 
-    let att_idx = b.last_attacker;
-    let dmg_seen = b.hit.recent_damage_sum;
-    let evading = out.move_xy.is_some();
-    let retreat = out.prefer_evade_over_duel;
-    log_v59(b, now, || {
-        log::info!(
-            "TF2BOT v5.9 iron_hit: evade={} retreat={} jump={} crouch={} tact={} att={} los={} dmg={:.0} hp={:.2}",
-            evading,
-            retreat,
-            jumped,
-            crouched,
-            tact,
-            att_idx,
-            has_los,
-            dmg_seen,
-            hp_ratio
-        );
-    });
-    true
+    // 3. 听声预瞄 (只在没有视野目标时; 受击急转接管时 v57_tgt_visible 为真, 天然让位)
+    let has_visual = local_data.v57_tgt_valid && local_data.v57_tgt_visible;
+    let pre = iron_preaim_tick(cmd, local_data, b, now, self_pos, has_visual);
+
+    if hit_active || pre {
+        local_data.taunt.cancel();
+        let att_idx = b.last_attacker;
+        let dmg_seen = b.hit.recent_damage_sum;
+        let evading = out.active && out.move_xy.is_some();
+        let retreat = out.prefer_evade_over_duel;
+        log_v59(b, now, || {
+            log::info!(
+                "TF2BOT v5.9 iron_hit: evade={} retreat={} jump={} crouch={} tact={} preaim={} vis={} att={} dmg={:.0} hp={:.2} yaw={:.0}",
+                evading,
+                retreat,
+                jumped,
+                crouched,
+                tact,
+                pre,
+                has_visual,
+                att_idx,
+                dmg_seen,
+                hp_ratio,
+                cmd.world_view_angles.y
+            );
+        });
+    }
+    hit_active || pre
 }
 
 // ===================== 泰坦侧 =====================
