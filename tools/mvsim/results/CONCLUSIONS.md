@@ -73,3 +73,11 @@ Scorch 引擎内铝热数值 / rodeo 偷电池 / 技能与核心 / Legion 远近
 - rare10m (1000 万场, 铁驭平均露头 89.5%) → 反泰坦撤退方向从「直线背对泰坦」改为 pick_best_cover() 真掩体点
   (basic_combat::pick_best_cover 提升可见性; 无掩体才回退背离方向)
 - tt_v7core/tp_v7core 数字口径: 近战有 CD + 剑 800 (MP 真值) + Northstar/Ronin 核心真值, 旧 tt_base1000/tt_core/…stale 作废
+
+## 8. 发布（v7.2，12-29 16:57）
+
+- 仓库 `Xiyinnnnnn/bp-ort-plus`：main 已推到 `4834277`（v7.0 36ea09d → v7.1 0dcd74a → v7.2 cb3783a → 文档+仿真资产 4834277），tag `v7.2`。
+- Release 资产 `bp-ort-plus-v7.2-win64.zip`（10,836,775 B，md5 `91f291a8a9a1f979047e3f1fdb6d0b22`），内含读取自 remap 重编的 DLL（3,156,480 B，md5 `010731e21849cdc6739afcda02d4e5b9`，本机路径串 0 条）。
+- 本章全部结论与日志随仓库 `tools/mvsim/results/` 一起公开；作废口径（没开核心的 `tt_base1000`、近战无冷却的三份旧日志）放 `results/superseded/` 并注明不可引用。
+- 已装机（`R2Northstar/plugins/bp_ort.dll` = 上述 md5）。
+- 仍缺：物理常量标定（等实机 mv 日志）；`bake` 路线库未接进 DLL；`~/tf2-maps/static_logs_hi` 与 `libtf2lzham.so` 不在本机 → 路线重烘跑不了。
