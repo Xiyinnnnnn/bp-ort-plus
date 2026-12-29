@@ -154,7 +154,13 @@ pub(super) fn pilot_route_select(
             let vfrac = view_rate(helper, top, bot, ptr, true).0;
             let high_ground =
                 (0.12..0.96).contains(&vfrac) && top.z - vfrac * 100.0 > origin.z + 30.0;
-            let drop_off = vfrac >= 1.0;
+            // v6.26 修: 原来 drop_off = vfrac>=1.0, 但那个探针只到 origin.z-24 (扣 +20 偏移=4u),
+            // 平地上一打空就把方向全判成「落差」→ cands=0 → route jump=false (日志 95/110 次不跳).
+            // 改用深探针 (向下 180u): 平地必命中, 真断崖才 1.0
+            let deep_bot = Vector3::new(ax, ay, origin.z - 160.0);
+            let deep_up = Vector3::new(ax, ay, origin.z + 20.0);
+            let deep = view_rate(helper, deep_up, deep_bot, ptr, true).0;
+            let drop_off = deep >= 1.0;
 
             // 太堵 / 是落差的方向直接淘汰 (不往墙上顶, 免得靠 unstick 拉回来)
             if clear < 0.60 || drop_off {
@@ -307,7 +313,8 @@ pub(super) fn pilot_run_and_gun(
     if out.trigger_jump_evade && on_ground && now >= local_data.v63_jump_next {
         cmd.buttons |= Action::Jump as u32;
     }
-    if out.trigger_slide_duck && !on_ground && now >= local_data.v63_jump_next {
+    // v6.26 修: 原来 !on_ground 时按 Duck → 空中一直蹲着 (日志 78 次 duck=true ground=false) = 滑铲跳黏地板
+    if out.trigger_slide_duck && on_ground && now >= local_data.v63_jump_next {
         cmd.buttons |= Action::Duck as u32;
     }
 

@@ -43,6 +43,7 @@ use crate::{
     utils::{get_c_char_array, iterate_c_array_sized},
 };
 
+pub mod mv_core; // v7.0 机动判定纯逻辑核 (DLL + 离线仿真共用)
 mod cmds;
 mod cmds_exec;
 mod cmds_helper;
@@ -138,6 +139,10 @@ pub(super) struct BotData {
     aggro_idx: usize,
     aggro_score: f32,
     aggro_time: f32,
+    // ---- v6.24 仇恨记忆: 4 槽记「谁在打我」, 3s 半衰 (原来是即时 hint ×1.7, 不留记忆) ----
+    threat_idx: [u32; 4],
+    threat_val: [f32; 4],
+    threat_tick: f32,
     seen_time: f32,
     seen_pos: Vector3,
     ordnance_next: f32,
@@ -161,6 +166,7 @@ pub(super) struct BotData {
     grapple_hold_start: f32,
     grapple_start_yaw: f32,
     grapple_side: f32,
+    grapple_anchor: Vector3, // v6.33 钩爪锚点坐标 (拉拽全程按住技能键 + 视线锁锚点)
     stim_rush_until: f32,
     cloak_flank_until: f32,
     frag_boost_next: f32,
@@ -168,6 +174,8 @@ pub(super) struct BotData {
     wall_kick_next: f32,
     wall_chain_until: f32,
     mob_wall_kick: u32,
+    wall_scrape_until: f32,   // v6.12 单次蹭墙窗口终点 (防原地贴墙磨)
+    wall_scrape_cd: f32,      // v6.12 蹭墙放弃后冷却
     ground_ticks: u8,
     stuck_hop_next: f32,
     last_jump_time: f32,
@@ -183,6 +191,22 @@ pub(super) struct BotData {
     zipline_next: f32,
     mob_zipline_ok: u32,
     mob_slide_ok: u32,
+    mob_duck_killed: u32, // v6.30 全局闸削掉的低速蹲次数
+    mob_duck_log_next: f32,
+    mob_jump_killed: u32,
+    mob_jump_log_next: f32,
+    decoy_next: f32, // v7.11 幻影诱骗冷却
+    duck_latch_until: f32, // v7.11 蹲下闩锁(防蹲起抖动)
+    low_speed_since: f32,  // v7.11 低速起始时间(防蹲着左右走)
+    // ---- v7.0 机动单一权威状态 ----
+    mv_state: u8,
+    mv_since: f32,
+    mv_kick_next: f32,
+    mv_wall_side: i8,
+    mv_wall_since: f32,
+    mv_kicks: u32,
+    mv_hops: u32,
+    mv_log_next: f32,
     titan_ord_next: f32,
     titan_persona: u8,
     // ---- v4.2 贴墙卡死升级 (6s 内二次卡 -> 拉黑目标 + 强制侧移+跳离开墙) ----
@@ -629,6 +653,25 @@ impl Plugin for Bots {
     }
 
     fn runframe(&self, engine_token: EngineToken) {
+        // v6.27 一次性: 把游戏真实移动 cvar 打出来 (仿真/手感全靠这几个数, 别再猜)
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static DUMPED: AtomicBool = AtomicBool::new(false);
+            if !DUMPED.swap(true, Ordering::Relaxed) {
+                let mut parts: Vec<String> = Vec::new();
+                for name in [
+                    "sv_gravity", "sv_accelerate", "sv_airaccelerate", "sv_airdecay", "sv_friction",
+                    "sv_stopspeed", "sv_maxspeed", "sv_maxvelocity", "sv_walkspeed", "sv_wateraccelerate",
+                    "sv_waterfriction", "sv_water_movespeed_mult", "sv_stepsize", "sv_jump_impulse",
+                    "player_gravityscale", "sv_duck_collision_cylinder_total",
+                ] {
+                    if let Ok(c) = rrplug::prelude::ConVarStruct::find_convar_by_name(name, engine_token) {
+                        parts.push(format!("{}={}", name, c.get_value_f32()));
+                    }
+                }
+                log::info!("TF2BOT v6.27 realparams: {}", parts.join(" "));
+            }
+        }
         // v5.0.4 (2026-12-27): 撤掉每帧 sq_top_guard —— 03:26:20 崩点 server.dll+0x30312 (读 0xf8,
         // 槽 value=0 而类型位仍当引用型) 只有「守卫把还在用的槽也弹掉」能解释; 换成 30s 一条采样日志量漏速
         if let Some(sqvm) = SQVM_SERVER

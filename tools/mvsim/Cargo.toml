@@ -1,0 +1,10 @@
+[package]
+name = "mvsim"
+version = "7.0.0"
+edition = "2021"
+
+[[bin]]
+name = "mvsim"
+path = "src/main.rs"
+
+[dependencies]

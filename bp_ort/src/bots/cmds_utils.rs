@@ -836,8 +836,9 @@ pub unsafe fn find_player_in_view<'a>(
     // v4.7.1 (参考包) 视觉死角门控: 只有正面 ±55°(水平总 FOV 110°) 且 ±42°(垂直) 内才算"看见"
     // (旧的 dot(normalize(target-pos), view_angles) 把角度当方向向量用 ≈ 没有门控;
     //  受击 / 声音触发走 update_damage_react 的强制目标通道, 不受此门控)
-    const BOT_HFOV: f32 = 55_f32;
-    const BOT_VFOV: f32 = 42_f32;
+    // v7.9 玩家投诉"我站着不动没人开枪": 55°/42° 视锥太窄 → 目标获取阶段看不到侧前方的静止目标
+    const BOT_HFOV: f32 = 80_f32;
+    const BOT_VFOV: f32 = 55_f32;
     // v4.22 (参考包 v4.9.2): 泰坦专属视锥 80/55, 与铁驭 55/42 解耦
     let (hfov, vfov) = if titan_mode {
         (80_f32, 55_f32)
@@ -902,14 +903,13 @@ pub unsafe fn find_player_in_view<'a>(
                 } else {
                     0.0
                 };
-                let aim = Vector3::new(target.x, target.y, target.z + zoff);
                 let player_ptr: *mut CPlayer = player;
                 let accept = |fraction: f32, ent: *const CBaseEntity| -> bool {
                     if std::ptr::addr_eq(ent, player_ptr) {
                         return true;
                     }
                     if !titan_mode {
-                        return fraction == 1.0;
+                        return fraction >= 0.98;
                     }
                     // 打到目标自己的泰坦壳(玩家在泰坦里时命中实体会是队友/宠物泰坦)也算看见
                     let pt = (helper.sv_funcs.get_pet_titan)(player_ptr as *const CPlayer);
@@ -918,11 +918,21 @@ pub unsafe fn find_player_in_view<'a>(
                     }
                     fraction >= super::cmds::titan_v493::titan_los_threshold(target_is_titan)
                 };
-                Some(view_rate(helper, pos, aim, player_ptr, false)).and_then(|(fraction, ent)| {
-                    accept(fraction, ent)
-                        .then(|| view_rate(helper, pos, aim, player_ptr, true))
-                        .and_then(|(fraction, ent)| accept(fraction, ent).then_some(player))
-                })
+                // v7.12 窗口/护栏: 只 trace 脚底一个点 → 隔着开放窗口(窗台挡脚)永远判"看不见"
+                //   改成多高度尝试: 脚 → 胸(48) → 头(64) → 25, 任一通畅就算看见
+                let mut seen = false;
+                for hz in [zoff, 48.0, 64.0, 25.0, 12.0] {
+                    let aim = Vector3::new(target.x, target.y, target.z + hz);
+                    let (fraction, ent) = view_rate(helper, pos, aim, player_ptr, false);
+                    if accept(fraction, ent) {
+                        let (f2, e2) = view_rate(helper, pos, aim, player_ptr, true);
+                        if accept(f2, e2) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                }
+                seen.then_some(player)
             })
     } {
         return Some((target, true));

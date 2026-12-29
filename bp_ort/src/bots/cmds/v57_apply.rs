@@ -420,11 +420,25 @@ pub(super) fn iron_tick_and_apply_v57(
             0.0
         };
 
+        // v6.32 破循环(同 v55): 原来 is_wallrunning = 空中 && speed>380, 380 只有墙跑才给得起
+        // 改真实判据: 空中 + 侧壁贴住 64u 内
+        let vyaw = cmd.world_view_angles.y.to_radians();
+        let vf = [vyaw.cos(), vyaw.sin()];
+        let mut near_wall = false;
+        if !on_ground {
+            for d in [[-vf[1], vf[0]], [vf[1], -vf[0]]] {
+                let to = Vector3::new(origin.x + d[0] * 70.0, origin.y + d[1] * 70.0, origin.z);
+                if trace_fraction_at_height(helper, player, origin, to, 40.0) < 0.92 {
+                    near_wall = true;
+                }
+            }
+        }
+
         let mout = local_data.v57_slidehop.tick(MovementTacticalCtx {
             now,
             is_titan: false,
             on_ground,
-            is_wallrunning: !on_ground && speed_xy > 380.0,
+            is_wallrunning: near_wall,
             in_low_ceiling_or_deadend: ceil_blocked,
             speed_xy,
             self_hp_ratio: hp_ratio,

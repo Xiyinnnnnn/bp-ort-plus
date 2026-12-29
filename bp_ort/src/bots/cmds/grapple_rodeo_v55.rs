@@ -79,7 +79,7 @@ impl GrappleRodeoState {
                 let len = (dx * dx + dy * dy).sqrt().max(1.0);
                 return GrappleRodeoOutput {
                     active: true,
-                    fire_tactical_grapple: ctx.grapple_ready && len > 420.0 && len < 980.0,
+                    fire_tactical_grapple: ctx.grapple_ready && len > 260.0 && len < 980.0, // v6.32: 420→260 (近锚也能甩)
                     trigger_jump: true,
                     move_xy: Some([dx / len, dy / len]),
                     aim_pos: Some([d[0], d[1], d[2] + 95.0]),

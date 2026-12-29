@@ -48,7 +48,9 @@ impl WallParkourState {
         }
 
         let dz_to_goal = ctx.goal_pos[2] - ctx.self_pos[2];
-        let want_climb = dz_to_goal > 85.0 || (ctx.stuck_time > 0.35 && ctx.wall_front.is_some());
+        // v7.5 治"莫名其妙爬最高点": 原来只要目标高 85u 就爬墙 → bot 见墙就往上卡
+        // 现在必须「真卡住了(0.35s 没动)」且前方有墙才允许爬
+        let want_climb = ctx.stuck_time > 0.35 && ctx.wall_front.is_some() && dz_to_goal > 60.0;
 
         // 1. 蹭墙爬（Wall-climb / 高台翻越）
         if want_climb {
@@ -100,20 +102,49 @@ impl WallParkourState {
         };
 
         // 仅在移动速度足够、且不是站在小死角里发呆时蹭墙
-        if hit.dist > 54.0 || ctx.speed_xy < 185.0 || (!ctx.wants_fast_traverse && !ctx.is_wallrunning) {
+        // v6.31 距离门 54→95 (探墙也给到 95), 速度门 185→190: 冲刺 260 天生满足
+        if hit.dist > 250.0 || ctx.speed_xy < 190.0 || (!ctx.wants_fast_traverse && !ctx.is_wallrunning) {
             self.wall_contact_start = None;
             return ParkourCmdOutput::default();
         }
 
+        // v6.32 上墙前置: 250u 内探到侧墙 → 主动 45° 斜着压过去 (原来只在 95u 内反应, 走路的 bot 永远碰不到墙)
+        if ctx.on_ground && !ctx.is_wallrunning && hit.dist > 95.0 {
+            self.wall_contact_start = None;
+            let gx = ctx.goal_pos[0] - ctx.self_pos[0];
+            let gy = ctx.goal_pos[1] - ctx.self_pos[1];
+            let glen = (gx * gx + gy * gy).sqrt().max(1.0);
+            let mx = (gx / glen) * 0.70 - hit.normal_xy[0] * 0.72;
+            let my = (gy / glen) * 0.70 - hit.normal_xy[1] * 0.72;
+            let mlen = (mx * mx + my * my).sqrt().max(1.0);
+            return ParkourCmdOutput {
+                active: true,
+                trigger_jump: false,
+                force_crouch_release: true,
+                move_xy: Some([mx / mlen, my / mlen]),
+                yaw_bias_deg: (side as f32) * -10.0,
+            };
+        }
+
         // 如果已经在地面但紧贴墙并想加速，先起跳上墙
-        if ctx.on_ground && !ctx.is_wallrunning && ctx.now - self.last_wall_kick_time > 0.55 {
+        if ctx.on_ground && !ctx.is_wallrunning && ctx.now - self.last_wall_kick_time > 0.55
+            && ctx.now - self.last_climb_jump_time > 0.22
+        {
             self.wall_contact_start = Some(ctx.now);
             self.last_wall_side = side;
+            self.last_climb_jump_time = ctx.now;
+            // v6.31 起跳当帧就得朝墙压: 原来 move_xy=None, 寻路还把 bot 往离墙方向拉 → 跳了也贴不上墙
+            let gx = ctx.goal_pos[0] - ctx.self_pos[0];
+            let gy = ctx.goal_pos[1] - ctx.self_pos[1];
+            let glen = (gx * gx + gy * gy).sqrt().max(1.0);
+            let mx = (gx / glen) * 0.45 - hit.normal_xy[0] * 0.85;
+            let my = (gy / glen) * 0.45 - hit.normal_xy[1] * 0.85;
+            let mlen = (mx * mx + my * my).sqrt().max(1.0);
             return ParkourCmdOutput {
                 active: true,
                 trigger_jump: true,
                 force_crouch_release: true,
-                move_xy: None,
+                move_xy: Some([mx / mlen, my / mlen]),
                 yaw_bias_deg: (side as f32) * -8.0,
             };
         }
@@ -124,8 +155,8 @@ impl WallParkourState {
 
         // 贴墙 0.10~0.28s 之间或刚换到另一面墙 -> 立刻蹭墙跳推出去
         let switched_wall = self.last_wall_side != 0 && self.last_wall_side != side;
-        if (ctx.is_wallrunning && (contact_dur >= 0.10 || switched_wall))
-            && ctx.now - self.last_wall_kick_time >= 0.22
+        if (ctx.is_wallrunning && (contact_dur >= 0.05 || switched_wall))
+            && ctx.now - self.last_wall_kick_time >= 0.18
         {
             self.last_wall_kick_time = ctx.now;
             self.last_wall_side = side;

@@ -214,7 +214,7 @@ pub(super) fn iron_tick_and_apply(
         let left_dir = [-fwd[1], fwd[0]];
         let right_dir = [fwd[1], -fwd[0]];
         let probe = |d: [f32; 2]| -> Option<WallHit> {
-            const PROBE: f32 = 70.0;
+            const PROBE: f32 = 260.0; // v6.32 再放宽: 260u 内探到墙就主动靠过去墙跑 (原来路中间根本没墙可蹭)
             let to = Vector3::new(
                 origin.x + d[0] * PROBE,
                 origin.y + d[1] * PROBE,
@@ -223,7 +223,7 @@ pub(super) fn iron_tick_and_apply(
             let f = trace_fraction_at_height(helper, player, origin, to, 40.0);
             if f < 0.97 {
                 let dist = f * PROBE;
-                if dist <= 62.0 {
+                if dist <= 250.0 {
                     return Some(WallHit {
                         dist,
                         normal_xy: [-d[0], -d[1]],
@@ -245,18 +245,28 @@ pub(super) fn iron_tick_and_apply(
             local_data.target_pos
         };
 
+        // v6.31 破循环: 原来 is_wallrunning = 空中 && speed_xy>380, 而 380 只有墙跑本身给得起
+        // → 蹬墙段永远不执行 → 永不墙跑。改成按「空中 + 侧壁贴住」判定(墙跑的真实判据)
+        let wl_now = probe(left_dir);
+        let wr_now = probe(right_dir);
+        let wf_now = probe(fwd);
+        let on_wall_air = !on_ground
+            && (wl_now.map(|h| h.dist <= 64.0).unwrap_or(false)
+                || wr_now.map(|h| h.dist <= 64.0).unwrap_or(false));
+
         let pctx = ParkourContext {
             now,
             is_titan: false,
             on_ground,
-            is_wallrunning: !on_ground && speed_xy > 380.0,
+            is_wallrunning: on_wall_air,
             speed_xy,
             self_pos: [origin.x, origin.y, origin.z],
             goal_pos: [goal.x, goal.y, goal.z],
-            wall_left: probe(left_dir),
-            wall_right: probe(right_dir),
-            wall_front: probe(fwd),
-            stuck_time: 0.0, // 未接 (参考包假设外部给; 实机看有没有必要)
+            wall_left: wl_now,
+            wall_right: wr_now,
+            wall_front: wf_now,
+            // v7.5: 接上真实卡住计时 (低速 <60 持续多久) —— 之前写死 0.0
+            stuck_time: if speed_xy < 60.0 { now - local_data.stuck_since } else { 0.0 },
             wants_fast_traverse: true,
         };
         let pout = local_data.v55_parkour.tick(pctx);

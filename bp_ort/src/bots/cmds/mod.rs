@@ -52,6 +52,7 @@ pub(super) mod v59_apply;
 pub(super) mod v60_apply;
 pub(super) mod v62_apply;
 pub(super) mod v63_apply;
+pub(super) mod mobility_v7; // v7.0 铁驭机动单一权威
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);
@@ -296,6 +297,45 @@ pub(super) fn get_cmd(
             // v5.4 (参考包 community_taunts): 击杀后社区嘲讽 —— 必须排在所有机动/战斗/Layer0/蓄力之后覆写
             if !v55_active && !v57_active {
                 taunt_v54::tick_and_apply(&mut cmd, player, &helper, local_data);
+            }
+            // v6.30 全局兜底闸: 用户要求「没有加速技巧就不许蹲」——
+            // 真冲刺只有 260, 所以门设 340: 激素 338 / 墙跑 420 / 钩爪 420 / 捏雷爆发 之后才准 Duck;
+            // 头顶有矮障碍(钻洞)例外。v55/v57/v59/v62/v63 任何漏出来的蹲都在这被削掉
+            {
+                let mut vv = Vector3::ZERO;
+                let vel = get_velocity_vector(&helper, player, &mut vv);
+                let sp = (vel.x * vel.x + vel.y * vel.y).sqrt();
+                let gor = unsafe { *player.get_origin(&mut vv) };
+                let head = basic_combat::head_blocked(&helper, player, gor);
+                // v7.5 蹲着走: 只有「头顶真被挡」或「起跳/滑铲跳后 0.12s 内」才准蹲
+                //   (原来只按速度门 340 → 高速蹭地的模块(57/62/63)一蹲就一路蹲着走)
+                let recent_jump = helper.globals.curTime - local_data.last_jump_time <= 0.12;
+                // v7.11 低顶禁跳: 头顶 72u 内被挡(柱子/矮顶/架子) → 一律不许 Jump, 削掉"硬跳硬蹭"
+                //   (v55/v57/v62/v63/basic_combat 都会往 cmd 里按 Jump, 逐个改门不现实 → 出口兜)
+                if head && cmd.buttons & (Action::Jump as u32) != 0 {
+                    cmd.buttons &= !(Action::Jump as u32);
+                    local_data.mob_jump_killed = local_data.mob_jump_killed.saturating_add(1);
+                    if helper.globals.curTime >= local_data.mob_jump_log_next {
+                        local_data.mob_jump_log_next = helper.globals.curTime + 1.0;
+                        log::info!(
+                            "TF2BOT v7.11 jumpgate: 低顶禁跳 killed={}",
+                            local_data.mob_jump_killed
+                        );
+                    }
+                }
+                let duck_latch = helper.globals.curTime < local_data.duck_latch_until;
+                if cmd.buttons & (Action::Duck as u32) != 0 && sp < 340. && !head && !recent_jump && !duck_latch {
+                    cmd.buttons &= !(Action::Duck as u32);
+                    local_data.mob_duck_killed = local_data.mob_duck_killed.saturating_add(1);
+                    if helper.globals.curTime >= local_data.mob_duck_log_next {
+                        local_data.mob_duck_log_next = helper.globals.curTime + 1.0;
+                        log::info!(
+                            "TF2BOT v6.30 duckgate: spd={:.0} killed={} (低速蹲已被削掉)",
+                            sp,
+                            local_data.mob_duck_killed
+                        );
+                    }
+                }
             }
             cmd
         }

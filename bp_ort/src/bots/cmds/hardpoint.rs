@@ -95,8 +95,9 @@ pub fn basic_cap_holding(
             });
             local_data.patrol_target = Some(patrol_target);
 
-            if distance(patrol_target, origin) <= 50.
-                || is_timedout(local_data.last_moved_from_cap, helper, 2.)
+            // v6.21 占点不站桩: 到位判定 50→90u, 巡逻超时 2.0→0.7s (原来是到点站 2 秒)
+            if distance(patrol_target, origin) <= 90.
+                || is_timedout(local_data.last_moved_from_cap, helper, 0.7)
             {
                 local_data.patrol_target.take();
                 local_data.last_moved_from_cap = time(helper);

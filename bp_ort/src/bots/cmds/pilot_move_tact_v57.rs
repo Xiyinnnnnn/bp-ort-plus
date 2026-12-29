@@ -59,7 +59,7 @@ impl SlideHopState {
         let allow_hop = !ctx.in_low_ceiling_or_deadend
             && !ctx.is_wallrunning
             && ctx.wants_fast_traverse
-            && ctx.speed_xy >= 235.0;
+            && ctx.speed_xy >= 320.0; // v6.32: 235→320, 和 basic_combat 的滑铲跳门一致(冲刺 260 不跳)
 
         if allow_hop {
             // 刚落地瞬间进入短滑铲窗口
