@@ -47,6 +47,29 @@ fn wrap_yaw_v75(mut d: f32) -> f32 {
 pub(super) fn solve_frag_airburst(
     eye: Vector3,
     tgt: Vector3,
+    tvel: Vector3,
+    own_v: Vector3,
+    ceil_clear: f32,
+) -> Option<FragThrow> {
+    // v7.5b 移动目标提前量: 用上一轮飞行时间迭代 3 次 (仿真: 不迭代 200u/s 横移时误差 200~400u / 击杀 0%)
+    let mut tl = 0.8_f32;
+    let mut best: Option<FragThrow> = None;
+    for _ in 0..4 {
+        let lead = Vector3::new(tgt.x + tvel.x * tl, tgt.y + tvel.y * tl, tgt.z + tvel.z * tl * 0.5);
+        match solve_frag_airburst_raw(eye, lead, own_v, ceil_clear) {
+            Some(sol) => {
+                tl = sol.t_fly;
+                best = Some(sol);
+            }
+            None => break,
+        }
+    }
+    best
+}
+
+fn solve_frag_airburst_raw(
+    eye: Vector3,
+    tgt: Vector3,
     own_v: Vector3,
     ceil_clear: f32,
 ) -> Option<FragThrow> {
@@ -260,7 +283,7 @@ pub(super) fn sniper_grudge_tick(
             let ceil_clear = cf * 620.0;
             // 爆点: 目标胸口上方 40u (空爆)
             let tgt = gp + Vector3::new(0.0, 0.0, 40.0);
-            if let Some(sol) = solve_frag_airburst(eye, tgt, own_v, ceil_clear) {
+            if let Some(sol) = solve_frag_airburst(eye, tgt, Vector3::ZERO, own_v, ceil_clear) {
                 let aim = Vector3::new(sol.pitch_deg, sol.yaw_deg, 0.0);
                 cmd.world_view_angles = aim;
                 cmd.camera_angles = aim;

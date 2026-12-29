@@ -542,6 +542,7 @@ pub(crate) fn basic_combat(
                         if let Some(sol) = super::v75_apply::solve_frag_airburst(
                             eye,
                             tp + Vector3::new(0., 0., 40.),
+                            tvel,
                             own_v,
                             ucf * 620.,
                         ) {
