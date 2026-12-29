@@ -395,6 +395,12 @@ pub(super) struct BotData {
     v77_log_next: f32,
     // ---- v7.8 开火频率两档 / 视距 / 残血掩体 ----
     v78_log_next: f32,
+    // ---- v7.9 半自动全自动 / 刚枪左右机动(蹭墙跑) ----
+    v79_strafe_dir: f32,
+    v79_strafe_next: f32,
+    v79_hop_next: f32,
+    v79_wall_next: f32,
+    v79_log_next: f32,
 }
 
 #[derive(Debug)]

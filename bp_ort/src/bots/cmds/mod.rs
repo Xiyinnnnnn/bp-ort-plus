@@ -58,6 +58,7 @@ pub(super) mod v75_apply; // v7.5 距离精度 / 真值破片雷空爆 / 被狙�
 pub(super) mod v76_apply; // v7.6 雷/烟/炸蛛强化闪避 + 距离反应/开火曲线 + 近身一拳秒杀
 pub(super) mod v77_apply; // v7.7 准度两档 + 胸/头打点 + 受击临时爆发
 pub(super) mod v78_apply; // v7.8 开火频率两档 + 视距 4800 + 残血才找掩体
+pub(super) mod v79_apply; // v7.9 半自动扣成全自动 + 刚枪左右机动(蹭墙跑/bhop)
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);
@@ -308,7 +309,11 @@ pub(super) fn get_cmd(
                 v75_apply::sniper_grudge_tick(&mut cmd, player, &helper, local_data);
             }
             // v7.6: 雷/烟/炸蛛强化闪避 (最高优先) + 炸蛛优先击杀 + 近身一拳秒杀 (铁驭 & 泰坦通用)
-            v76_apply::v76_tick_and_apply(&mut cmd, player, &helper, local_data);
+            let v76_acted = v76_apply::v76_tick_and_apply(&mut cmd, player, &helper, local_data);
+            // v7.9: 刚枪左右机动 (A-D 抖步 + bhop + 侧墙蹭墙跑) + 主动靠近 (v76 接管时让位)
+            if !v76_acted {
+                v79_apply::duel_mobility_tick(&mut cmd, player, &helper, local_data);
+            }
             // v5.4 (参考包 community_taunts): 击杀后社区嘲讽 —— 必须排在所有机动/战斗/Layer0/蓄力之后覆写
             if !v55_active && !v57_active {
                 taunt_v54::tick_and_apply(&mut cmd, player, &helper, local_data);

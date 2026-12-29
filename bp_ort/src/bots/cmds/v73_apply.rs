@@ -131,21 +131,8 @@ pub(super) fn punch_compensation(player: &CPlayer) -> (f32, f32) {
 /// 连射: 一直 true (引擎按武器上限截断)
 /// 半自动: 只在节拍点 true 一 tick (预瞄区节奏拉满且几乎无抖)
 pub(super) fn fire_gate(local_data: &mut BotData, now: f32, zone: bool) -> bool {
-    if local_data.v73_fire_mode != FM_SEMI {
-        return true;
-    }
-    if now < local_data.v73_next_click {
-        return false;
-    }
-    let rps = local_data.v73_fire_rps.max(0.5);
-    let base = 1.0 / rps;
-    // v7.8 开火频率 +两档: 节拍一律贴满 (原 zone 1.00~1.04 / 平时 1.02~1.12)
-    let jit = if zone {
-        1.0 + rand01(now, 7) * 0.02
-    } else {
-        1.0 + rand01(now, 7) * 0.05
-    };
-    local_data.v73_next_click = now + base * jit;
+    // v7.9 半自动扣成全自动: 一律按住 Attack, 引擎按武器自身射速上限截断
+    let _ = (local_data, now, zone);
     true
 }
 
