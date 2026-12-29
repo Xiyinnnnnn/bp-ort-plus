@@ -23,3 +23,6 @@ __pycache__/
 *.pyc
 # 本地配置 / 分析产物
 settings.json
+
+# 仿真落盘资产（*.log 规则例外）
+!tools/mvsim/results/**

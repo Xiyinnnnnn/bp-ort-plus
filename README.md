@@ -79,6 +79,9 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 
 | 版本 | 主要内容 |
 |---|---|
+| v7.2 | 铁驭反泰坦门控 + 撤退真掩体：只有当敌方泰坦是浪人/北极星、且手上是充能步枪/Archer 时才走反泰坦流程（其余五机反杀率 ≤0.03%，直接跑）+ 撤退方向从直线背对改 `pick_best_cover()` 真掩体（1000 万场：铁驭露头占比 89.5%）；依据 `tools/mvsim/results/tp_v7core.log`、`rare10m.log` |
+| v7.1 | 核心时机按仿真标定：Northstar / Legion / Ion 去掉 1050u 距离门限（到位即开）、Tone 收紧到 `hp<0.55 && <820u`；依据 `tools/mvsim/results/gate_*.log`（5 组 × 23 图 × 49 对 × 250 轮 = 140 万场） |
+| v7.0 | 机动重写：`mv_core.rs` 零依赖判定核（DLL 与仿真同源）+ `mobility_v7.rs` 适配层 + `tools/mvsim` 60Hz Source 物理仿真（泰坦/铁驭对战、核心门限、极小概率、全流程） |
 | v6.11 | 机动重做 + 钩爪三式 + 战术技能：兔子跳高速维持（着地当帧连跳/纯侧移/880 收力）、失速蹭墙救速、连续蹭墙跳（0.30s 蹬墙叠速）、空中漂移门槛 150；钩爪 极限跳（最大射程 + 抓前起跳）/ 过墙角（蹭墙 + 硬拧 90°）/ 蜘蛛侠（快发快断卡冷却），冷却拆成独立 `grapple_next`（0.28s / 0.05s）；激素拳皇（不开枪抢身位 + 210u 出拳 0.55s）、隐身仅在敌人不可见时开、捏雷加速（frag boost）；机动表 J/S/H 与钩爪锚点全部由地图几何重烘（23 图） |
 | v6.3 | 底层 3 点微改 + 高速路线选择 / 边跑边打底线 / 真抛物线雷（Source pitch 负值=抬头、0.72 提前量、空爆捏雷）/ 预瞄狙击收口 |
 | v6.2 | 去挂感瞄准 + 赶路胸口水平预瞄 + 长枪掩体纪律 + 飞天防空防扎堆：`aim_de_robot_and_preaim`（SweatyAce 的铁驭瞄准数值被熟练老鸟档顶掉；预瞄到位反应 0.085s；首甩过冲回稳）+ `scoped_cover_discipline`（长枪回掩体/切副武器/禁前压）+ `pilot_air_bias_and_anti_clump`（找墙起跳、平地链滑铲跳、友军斥力、抬头防空）；接线层 `v62_apply.rs`，铁驭在 v5.9 之后 / v6.0 之前跑，v5.5/v5.7 接管或 v5.9 听声瞥枪接管时让位；泰坦只吃预瞄 |
@@ -97,7 +100,7 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 | v5.3.2 | 泰坦墙角脱困：4 向墙距 + V 型墙角口袋 + 门口拉扯 |
 | v5.3.1 | 首个公开版：相对上游的隐私清理、个人路径改相对 + `TF2BOT_MOBILITY_DIR`、ConVar 默认值修复 |
 
-判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 ` / `TF2BOT v5.8 ` / `TF2BOT v5.8.1 ` / `TF2BOT v5.9 ` / `TF2BOT v6.0 ` / `TF2BOT v6.2 ` / `TF2BOT v6.3 ` / `TF2BOT v6.9 ` / `TF2BOT v6.11 `（900ms~1s 限频，写入 `R2Northstar/logs/nslog*.txt`）。
+判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 ` / `TF2BOT v5.8 ` / `TF2BOT v5.8.1 ` / `TF2BOT v5.9 ` / `TF2BOT v6.0 ` / `TF2BOT v6.2 ` / `TF2BOT v6.3 ` / `TF2BOT v6.9 ` / `TF2BOT v6.11 ` / `TF2BOT v7.5 ` / `TF2BOT v7.9 ` / `TF2BOT v7.11 `（900ms~1s 限频，写入 `R2Northstar/logs/nslog*.txt`）。
 
 - v5.8 / v5.8.1：`kf: n= seq= bounty=`、`aggro: pilot|titan bot= tgt= bonus= flags=`、`lane: bot= cur= risk= -> best=`、`titan_lane: bot= cur= risk= -> best=`
 - v5.9：`iron_hit: evade= retreat= jump= crouch= tact= preaim= vis= yaw=`、`titan_react: preaim= shield= dash= smoke= melee= rear= behind= yaw=`
@@ -105,6 +108,7 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 - v6.2：`pilot: w= preaim= pitch= longgun= back= sidearm= clump= air_jump= slide= overhead= vis= dist= speed=`、`sidearm_switch: w= dist= hp=`、`titan_preaim: pitch= cue= vis=`
 - v6.3：`frag: pitch= yaw= cook= fly= dist=`（空爆解算，1s 限频）
 - v6.9：`fragboost: spd= hp= yaw=`（捏雷加速）
+- v7.x：`TF2BOT v7.5 grapple-melee:`、`TF2BOT v7.9 gravstar boost:`、`TF2BOT v7.11 jumpgate:`
 - v6.11：`mob: air_ratio X / peak_spd N / grapple_ok A / slide_ok B / zipline_ok C / bhop_ok D / wall_scrape E / wall_kick F`（30s 一条，看 peak_spd 是否站上 550+、wall_kick 是否连涨）
 
 ## 真人 MVP 探针
@@ -124,6 +128,7 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 | `data/mobility/` | 23 图静态机动表（运行时读，v6.11 由碰撞几何全量重烘） | 60u 量化格：`J kx ky kz` 禁跳 / `S kx ky kz mask` 膝高障碍 / `H kx ky kz dir` 滑铲跳直线段 |
 | `data/anchors/` | 23 图 `grapple_anchors`（v6.11 重烘：露天净空≥400u + 四向无膝挡，k-center 24 点） / `pilot_indoor_anchors` / `titan_flank_routes` + `_report.md` | JSON，由 `patch_gnut_anchors.py` 内联进 gnut |
 | `tools/bake/` | 解包 → 采样 → 烘焙 → 导出 全链路 + 探针 + 仿真 + 分析 | 见 `tools/bake/README.md` |
+| `tools/mvsim/` | 60Hz Source 物理仿真器（机动 / 泰坦与铁驭对战 / 核心门限 / 全流程 / 策略搜索）+ `results/` 全量落盘与数值来源表 | 见 `tools/mvsim/results/README.md`、`PROVENANCE.md` |
 
 数据全部由自有工具从地图几何派生，非官方资产。
 

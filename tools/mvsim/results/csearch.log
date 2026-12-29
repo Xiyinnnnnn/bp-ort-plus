@@ -1,0 +1,15 @@
+=== 战斗口径搜索: 23 图 × 12 代 × 16 个体, 每代每人对局 3 轮 (16人满配 60s, SweatyAce+真装备) ===
+[代 0] 最佳 K/D(vs 默认) = 1.038   sg=325 seek=275 near=120 ck=0.40 air_c=21 kout=0.72 touch=95 ride=1 sw=1
+[代 1] 最佳 K/D(vs 默认) = 1.054   sg=381 seek=275 near=150 ck=0.29 air_c=26 kout=0.77 touch=95 ride=1 sw=0
+[代 2] 最佳 K/D(vs 默认) = 1.043   sg=292 seek=245 near=143 ck=0.27 air_c=14 kout=0.83 touch=95 ride=1 sw=1
+[代 3] 最佳 K/D(vs 默认) = 1.021   sg=324 seek=360 near=143 ck=0.60 air_c=19 kout=0.34 touch=58 ride=1 sw=1
+[代 4] 最佳 K/D(vs 默认) = 1.060   sg=296 seek=360 near=143 ck=0.44 air_c=18 kout=0.31 touch=58 ride=1 sw=1
+[代 5] 最佳 K/D(vs 默认) = 1.034   sg=292 seek=207 near=145 ck=0.34 air_c=13 kout=0.83 touch=90 ride=1 sw=0
+[代 6] 最佳 K/D(vs 默认) = 1.045   sg=296 seek=307 near=150 ck=0.58 air_c=26 kout=0.31 touch=65 ride=1 sw=1
+[代 7] 最佳 K/D(vs 默认) = 1.086   sg=324 seek=270 near=143 ck=0.60 air_c=19 kout=0.36 touch=53 ride=1 sw=0
+[代 8] 最佳 K/D(vs 默认) = 1.012   sg=324 seek=270 near=143 ck=0.60 air_c=19 kout=0.36 touch=53 ride=1 sw=0
+[代 9] 最佳 K/D(vs 默认) = 1.053   sg=278 seek=270 near=93 ck=0.41 air_c=21 kout=0.37 touch=52 ride=1 sw=0
+[代 10] 最佳 K/D(vs 默认) = 1.038   sg=355 seek=252 near=143 ck=0.48 air_c=18 kout=0.39 touch=49 ride=1 sw=1
+[代 11] 最佳 K/D(vs 默认) = 1.021   sg=355 seek=360 near=143 ck=0.51 air_c=18 kout=0.33 touch=58 ride=1 sw=1
+
+搜索最优(对默认策略 K/D=1.086): sg=324 seek=270 near=143 ck=0.60 air_c=19 kout=0.36 touch=53 ride=1 sw=0
