@@ -55,6 +55,7 @@ pub(super) mod v63_apply;
 pub(super) mod mobility_v7; // v7.0 铁驭机动单一权威
 pub(super) mod v73_apply;
 pub(super) mod v75_apply; // v7.5 距离精度 / 真值破片雷空爆 / 被狙复仇雷 // v7.3 射速上限/半自动点射/压枪/预瞄区满火力/远距受击/扎堆禁蹲
+pub(super) mod v76_apply; // v7.6 雷/烟/炸蛛强化闪避 + 距离反应/开火曲线 + 近身一拳秒杀
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);
@@ -304,6 +305,8 @@ pub(super) fn get_cmd(
             if !v55_active && !v57_active {
                 v75_apply::sniper_grudge_tick(&mut cmd, player, &helper, local_data);
             }
+            // v7.6: 雷/烟/炸蛛强化闪避 (最高优先) + 炸蛛优先击杀 + 近身一拳秒杀 (铁驭 & 泰坦通用)
+            v76_apply::v76_tick_and_apply(&mut cmd, player, &helper, local_data);
             // v5.4 (参考包 community_taunts): 击杀后社区嘲讽 —— 必须排在所有机动/战斗/Layer0/蓄力之后覆写
             if !v55_active && !v57_active {
                 taunt_v54::tick_and_apply(&mut cmd, player, &helper, local_data);
@@ -361,7 +364,10 @@ pub(super) fn get_cmd(
                 };
                 local_data.v74_prev_t = now_v;
                 if !first {
-                    let max_step = if is_t { 330.0 } else { 300.0 } * dt_v;
+                    // v7.6: 出口限速按交战距离放宽 (近身跟枪要快: 铁驭 300→420, 泰坦 330→400), 远处不变
+                    let d76 = if local_data.v73_dist > 0.0 { local_data.v73_dist } else { 1200.0 };
+                    let max_step =
+                        v76_apply::view_clamp_rate_by_dist(d76, is_t) * dt_v;
                     let pv = local_data.v74_prev_view;
                     let mut dy = cmd.world_view_angles.y - pv.y;
                     while dy > 180.0 {

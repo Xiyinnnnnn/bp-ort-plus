@@ -384,6 +384,12 @@ pub(super) struct BotData {
     v75_grudge_until: f32,
     v75_throw_next: f32,
     v75_log_next: f32,
+    // ---- v7.6 雷烟炸蛛闪避 / 距离反应-开火曲线 / 近身秒拳 ----
+    v76_melee_next: f32,
+    v76_escape_dir: [f32; 2],
+    v76_last_t: f32,
+    v76_log_next: f32,
+    v76_melee_log_next: f32,
 }
 
 #[derive(Debug)]

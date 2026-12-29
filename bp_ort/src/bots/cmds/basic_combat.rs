@@ -886,6 +886,10 @@ pub(crate) fn basic_combat(
 
             // v7.3 压枪: 减掉武器后坐力 (punch) → 泼水时子弹仍落在准星上
             let (pcx, pcy) = super::v73_apply::punch_compensation(player);
+            // v7.6 压枪按距离: 越近补得越全 (1.0), 远处 0.82 (拟人)
+            let pg76 = super::v76_apply::punch_gain_by_dist(distance3(origin, target));
+            let pcx = pcx * pg76;
+            let pcy = pcy * pg76;
             cmd.world_view_angles.x = (aim_angles.x - pcx).clamp(-89., 89.);
             cmd.world_view_angles.y = aim_angles.y - pcy;
             cmd.world_view_angles.z = 0.;
@@ -893,7 +897,11 @@ pub(crate) fn basic_combat(
             // 开火纪律: 准星压进锥角之前不扣扳机 + v7.3 节拍门 (半自动点射 / 连射满占空)
             let allow = can_fire
                 && (local_data.v73_fire_mode == super::v73_apply::FM_CHARGE
-                    || super::v73_apply::fire_gate(local_data, helper.globals.curTime, local_data.v73_zone));
+                    || super::v73_apply::fire_gate(
+                        local_data,
+                        helper.globals.curTime,
+                        local_data.v73_zone || super::v76_apply::is_spray_dist(local_data.v73_dist),
+                    ));
             if !allow {
                 cmd.buttons &= !(Action::Attack as u32);
             } else if local_data.v73_fire_mode != super::v73_apply::FM_CHARGE {
@@ -1603,14 +1611,16 @@ pub(super) fn human_aim(
         super::v63_apply::lead_aim_point(local_data, local_data.weapon_class, origin, target)
     };
     // v7.4 预判跟枪 (即时命中枪): 按目标速度前推 0.06~0.13s (有预瞄才敢多推)
+    // v7.6: 越近越敢预判 (前推时间 ×1.35 @250u → ×1.0 @1200u+)
+    let v75_dist_lead = distance3(origin, target);
     if !is_titan && local_data.v63_proj_speed <= 0.0 {
-        let lt = if local_data.v73_zone {
+        let lt = (if local_data.v73_zone {
             0.13
         } else if local_data.v62_preaimed {
             0.10
         } else {
             0.06
-        };
+        }) * super::v76_apply::lead_scale_by_dist(v75_dist_lead); // v7.6 越近越能预判对手位移
         let tv = local_data.v63_tgt_vel;
         aim_point.x += tv.x * lt;
         aim_point.y += tv.y * lt;
@@ -1674,6 +1684,9 @@ pub(super) fn human_aim(
         // v6.1: 基线延迟换预设 min (旧 0.30)
         p.pilot_acquire_delay_min_s + local_data.aim_acquire_jit + air_extra
     }; // v3.8 削弱: 反应 0.18→0.30
+    // v7.6 距离-反应曲线: 越近越快 (220u ×0.40 → 1200u+ ×1.0), 但最短仍 ~0.046s 不瞬锁
+    let v76_dist = distance3(origin, target);
+    let reaction = reaction * super::v76_apply::react_scale_by_dist(v76_dist);
     if now - local_data.aim_target_since >= reaction {
         local_data.aim_goal = exact;
     }
@@ -1719,7 +1732,8 @@ pub(super) fn human_aim(
         * if spraying { 0.70 } else { 1.0 }
         * if local_data.v73_zone { 0.75 } else { 1.0 }
         * mood.amp_scale // v7.4 马枪窗 ×2.1 / 运气好窗 ×0.42
-        * super::v75_apply::accuracy_scale(wc, distance3(origin, target)).1; // v7.5 距离精度
+        * super::v75_apply::accuracy_scale(wc, distance3(origin, target)).1
+        * if is_titan { 1.0 } else { super::v76_apply::noise_scale_by_dist(v76_dist) }; // v7.6 越近瞄得越稳 // v7.5 距离精度
 
     let raw_desired = desired; // v3.8 开火锥角用无噪声真实目标角
     let t = now + local_data.aim_phase;
@@ -1764,6 +1778,10 @@ pub(super) fn human_aim(
             k *= 1.12; // v7.3 连射中跟枪更黏
         }
     }
+    if !is_titan {
+        // v7.6 越近跟枪越快 (泼水中): 增益×1.35 → 跟得紧 = 更准
+        k *= super::v76_apply::track_gain_scale_by_dist(v76_dist);
+    }
     if fast_air {
         // v4.7.1: 高速空中目标跟踪增益打折 (旧 0.69) → v6.1 按空中散布惩罚缩放 (1.0 - 0.31*scale)
         k *= 1.0 - 0.31 * p.pilot_air_spread_penalty_scale;
@@ -1782,7 +1800,8 @@ pub(super) fn human_aim(
         420.
     } else {
         // v6.1: 铁驭最大跟踪角速度按预设缩放 (旧 250)
-        250. * track_scale
+        // v7.6: 越近跟枪角速度上限越高 (泼水时可快速跟住横移目标)
+        250. * track_scale * super::v76_apply::track_speed_scale_by_dist(v76_dist)
     };
     for _ in 0..sub_steps {
         let ey = wrap_yaw_delta(desired.y - local_data.aim_cur.y);
@@ -1810,7 +1829,8 @@ pub(super) fn human_aim(
         } else if react_boost {
             380.
         } else {
-            260. * track_scale // v6.1: 单帧角速度硬钳位按预设缩放 (旧 260)
+            260. * track_scale
+                * super::v76_apply::track_speed_scale_by_dist(v76_dist) // v6.1 单帧硬钳位; v7.6 近距提速
         } * dt_c;
         let dy = wrap_yaw_delta(local_data.aim_cur.y - prev_yaw);
         if dy.abs() > max_step {
@@ -1877,6 +1897,7 @@ pub(super) fn human_aim(
             * if zone { 0.80 } else { 1.0 }
             * mood.cone_scale
             * super::v75_apply::accuracy_scale(wc, distance3(origin, target)).0
+            * super::v76_apply::fire_cone_scale_by_dist(v76_dist) // v7.6 越近越敢泼水(抢先手)
             * if suppress { 2.2 } else { 1.0 }
     };
 

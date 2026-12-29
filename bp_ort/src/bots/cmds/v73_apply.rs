@@ -238,7 +238,15 @@ pub(super) fn pilot_tick_and_apply_v73(
         if local_data.v73_hit_att != a || now - local_data.v73_hit_t > 1.2 {
             local_data.v73_hit_att = a;
             local_data.v73_hit_t = now;
-            local_data.v73_react_at = now + 0.10 + rand01(now, 3) * 0.10;
+            // v7.6 受击反应也按距离: 越近越快 (×0.40 @220u → ×1.0 @1200u)
+            let att_dist = unsafe { (helper.sv_funcs.get_player_by_index)(a as i32 + 1).as_mut() }
+                .map(|pa| {
+                    let mut av = Vector3::ZERO;
+                    distance3(origin, unsafe { *pa.get_origin(&mut av) })
+                })
+                .unwrap_or(1200.0);
+            local_data.v73_react_at =
+                now + (0.10 + rand01(now, 3) * 0.10) * super::v76_apply::react_scale_by_dist(att_dist);
         }
     }
     let reacting = att.is_some() && now - local_data.v73_hit_t < 2.2 && now >= local_data.v73_react_at;
@@ -254,7 +262,7 @@ pub(super) fn pilot_tick_and_apply_v73(
             if !firing && dist > 200.0 {
                 let a_ang = look_at(origin + Vector3::new(0., 0., 45.), ap + Vector3::new(0., 0., 45.));
                 let dt = 1.0 / 60.0;
-                let step = 300.0 * dt; // 300°/s 上限, 非瞬锁
+                let step = super::v76_apply::react_turn_rate(dist) * dt; // v7.6 越近转得越快 (300→396°/s), 非瞬锁
                 let cy0 = cmd.world_view_angles.y;
                 let cp0 = cmd.world_view_angles.x;
                 let ny = cy0 + wrap_yaw_delta_v73(a_ang.y - cy0).clamp(-step, step);
