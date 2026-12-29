@@ -79,6 +79,13 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 
 | 版本 | 主要内容 |
 |---|---|
+| v7.13 | 压枪改武器脚本真值 + 拟人化：① 解包 vpk `scripts/weapons/mp_weapon_*.txt`（65 把）+ `springs.txt`（27 根弹簧），每发 kick = `(base+random×0.5)×0.5×(soft+hard)×0.5×(hip_min+hip_max)`，稳态后坐 = `射速×|kick|/damping`；建 27 把铁驭武器真值表（r97 0.02° / car 0.07° / wingman 0.60° / 半自动手枪 0.44° / 狙击 0.27° / EVA-8 0.16°）；② 旧代码 ±7°/±14° 钳位**从未生效**（真值只有 0.02~0.6°），改为 `钳位 = 稳态×1.8`、下限 0.20°；③ **压枪拟人化**（不能像挂）：只压 72% / 80ms 一阶滞后 / 0.25° 死区（SMG 那点后坐手不动）/ ±12% 力度抖动 |
+| v7.12 | 真命中盒：① 解包 `englishclient_mp_common.bsp.pak000_dir.vpk` → `models/humans/pilots/pilot_*.mdl`（MDL v53，hitbox 表 68B/条），5 个铁驭模型一致：头 60.34~71.70（中心 66.02）、颈/上胸 50.40~62.27、胸 39.37~50.51、全身 −0.89~71.70、眼 64.0 → **引擎 origin 在眼高附近，故偏移 = 实测高度−64：头 +2.0 / 胸 −19.0 / 散弹 −28.5**（此前写的头 56u/胸 36u 其实是脖子和腹部，枪线从头顶飞过）；② 运行时每 0.5s trace 实测目标盒顶/盒底/头盒区间，蹲滑自动跟随；③ 散弹打点取实测盒 47%、头部瞄准取实测头盒中心、默认盒 62% 不越头下沿；④ 散弹射程门 620u；⑤ snap 窗口 18°/10° → 9°/6° |
+| v7.11 | 散弹/预瞄修正：① 散弹打点压到 28u（胸腹）、垂直预判 ×0.25、水平预判 ×1.35；② 预热转头 0→14° 线性（消除「呆住→猛甩」）、受击急转上限 420/380 → 330/300°/s；③ 丢视野 3s 内预瞄最后目击点（胸 +36u）并前推 ≤0.55s |
+| v7.10 | 上压力但像真人：① 见人就射角窗 近 18°→远 10°；② 跟枪增益 近 ×1.28 → 远 ×1.05（只放大增益不动转速上限）；③ 瞄准噪声 近 ×0.85 → 远 ×1.00；④ 人类反应下限 索敌 ≥0.10s / 受击 ≥0.06s、受击爆发 1.4→1.8s；⑤ 近距马枪窗 ≤700u amp 封顶 1.15；⑥ 被打且 ≤1500u 强制转火攻击者（仍走限速） |
+| v7.9b | 半自动只响一枪 → `fire_gate` 改每 tick 松/按键交替（60Hz ⇒ 30 click/s 上限，由引擎按射速截断） |
+| v7.9 | 半自动扣成全自动 + 刚枪机动：① `fire_gate` 放行；② 刚枪左右机动 A-D 抖步 / 原地 bhop / 侧墙蹭墙跑 + 主动前压；③ 近身仍走 v7.6 一拳秒杀 |
+| v7.8 | 开火频率 + 中远距交战：① 射速两档（rps×1.30 / 节拍贴满）+ 锥角 ×1.32；② 视距 3000→4800（中远距交战，`far_comp` 回收惩罚）；③ 残血（<50%）才找掩体、满血硬刚 |
 | v7.7 | 准度 +两档 + 胸/头打点 + 受击爆发（铁驭）：① 常驻 噪声×0.62 / 开火锥角×0.72 / 跟枪增益×1.18 / 索敌-受击反应×0.80；② 打点 `aim_mood_v77`：默认胸口 +36u、头 +56u，头窗 48%（20% 稳头 0.50/0.78 + 28% 略抖头 0.80/0.90），马枪窗 26%→10%；③ 被真人打后 1.4s 爆发窗：噪声×0.50 / 锥角×1.35（更早扣扳机）/ 跟枪×1.15 / 反应×0.55 / 半自动强制满速 / 整段锁头 56u；泰坦未改 |
 | v7.6 | 雷/烟/炸蛛强化闪避 + 距离曲线 + 近身一拳秒杀：① gnut `TF2BOT_FastThreats()`（~8Hz）快照 4 雷 + 电烟投掷弹（kind5，vpk 真值 fuse 0 / 半径 210 / 重甲 800）+ 炸蛛 Tick（kind6：`npc_frag_drone` + 飞行物 `mp_weapon_frag_drone`，真值 Health 60 / 自爆延迟 1.25s / 引爆距离 100u）+ 电烟体积 `sm:`；② 逃生：按 g=750 真值弹道推落点 + 引信 age 位置匹配估算 + 16 方向 trace 打分（墙检 ≥0.86）+ 方向滞回，铁驭雷快炸时起跳 / 泰坦走不出去交冲刺；炸蛛隔墙不躲、有视线 ≤950u 优先射杀、≤165u 直接拍爆；③ 距离曲线（越近）：索敌/受击反应 ×0.40（220u）→×1.0（1200u+）、开火锥角 ×1.90、瞄准噪声 ×0.68、跟枪增益 ×1.35、跟枪角速度上限 ×1.55、压枪补偿 1.0→0.82、预判前推 ×1.35、半自动 ≤520u 贴满速泼水、出口视角限速 铁驭 300→420 / 泰坦 330→400；④ 近身一拳秒杀：敌铁驭 ≤185u（泰坦 ≤300u）→ 清开火/技能/蹲 + 视角贴胸 + Melee + 前压，冷却 0.45/0.55s |
 | v7.5b | 破片雷加移动目标提前量迭代（4 次 t_fly 自洽）｜并行物理仿真（numpy 向量化 + Pool(14)，96 格 × 1500 = 144k 条弹道 / 0.37s）：clean 空爆 97.6%·击杀 100%；real（瞄准 σ0.6° + 60Hz cook 定量）空爆 96.0%·击杀 100%；noisy（cook σ0.05s）52.7%/33.1% ⇒ cook 必须精确不抖 |
@@ -106,7 +113,7 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 | v5.3.2 | 泰坦墙角脱困：4 向墙距 + V 型墙角口袋 + 门口拉扯 |
 | v5.3.1 | 首个公开版：相对上游的隐私清理、个人路径改相对 + `TF2BOT_MOBILITY_DIR`、ConVar 默认值修复 |
 
-判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 ` / `TF2BOT v5.8 ` / `TF2BOT v5.8.1 ` / `TF2BOT v5.9 ` / `TF2BOT v6.0 ` / `TF2BOT v6.2 ` / `TF2BOT v6.3 ` / `TF2BOT v6.9 ` / `TF2BOT v6.11 ` / `TF2BOT v7.5 ` / `TF2BOT v7.6 ` / `TF2BOT v7.7 ` / `TF2BOT v7.9 ` / `TF2BOT v7.11 `（900ms~1s 限频，写入 `R2Northstar/logs/nslog*.txt`）。
+判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 ` / `TF2BOT v5.8 ` / `TF2BOT v5.8.1 ` / `TF2BOT v5.9 ` / `TF2BOT v6.0 ` / `TF2BOT v6.2 ` / `TF2BOT v6.3 ` / `TF2BOT v6.9 ` / `TF2BOT v6.11 ` / `TF2BOT v7.5 ` / `TF2BOT v7.6 ` / `TF2BOT v7.7 ` / `TF2BOT v7.8 ` / `TF2BOT v7.9 ` / `TF2BOT v7.11 ` / `TF2BOT v7.12 ` / `TF2BOT v7.13 `（900ms~1s 限频，写入 `R2Northstar/logs/nslog*.txt`）。
 
 - v5.8 / v5.8.1：`kf: n= seq= bounty=`、`aggro: pilot|titan bot= tgt= bonus= flags=`、`lane: bot= cur= risk= -> best=`、`titan_lane: bot= cur= risk= -> best=`
 - v5.9：`iron_hit: evade= retreat= jump= crouch= tact= preaim= vis= yaw=`、`titan_react: preaim= shield= dash= smoke= melee= rear= behind= yaw=`
@@ -114,7 +121,7 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 - v6.2：`pilot: w= preaim= pitch= longgun= back= sidearm= clump= air_jump= slide= overhead= vis= dist= speed=`、`sidearm_switch: w= dist= hp=`、`titan_preaim: pitch= cue= vis=`
 - v6.3：`frag: pitch= yaw= cook= fly= dist=`（空爆解算，1s 限频）
 - v6.9：`fragboost: spd= hp= yaw=`（捏雷加速）
-- v7.x：`TF2BOT v7.7 aim:`、`TF2BOT v7.6 hazard:`、`TF2BOT v7.6 tick_shoot:`、`TF2BOT v7.6 tick_melee:`、`TF2BOT v7.6 melee_kill:`、`TF2BOT v7.5 grapple-melee:`、`TF2BOT v7.9 gravstar boost:`、`TF2BOT v7.11 jumpgate:`
+- v7.x：`TF2BOT v7.7 aim:`、`TF2BOT v7.6 hazard:`、`TF2BOT v7.6 tick_shoot:`、`TF2BOT v7.6 tick_melee:`、`TF2BOT v7.6 melee_kill:`、`TF2BOT v7.5 grapple-melee:`、`TF2BOT v7.9 gravstar boost:`、`TF2BOT v7.11 jumpgate:`、`TF2BOT v7.8 fire:`（射速档/锥角/视距/残血门）、`TF2BOT v7.9 duel:`（刚枪机动）、`TF2BOT v7.12 box:`（实测命中盒 top/bot/head/grp）、`TF2BOT v7.13 recoil:`（武器真值钳位 + 拟人压枪参数）
 - v6.11：`mob: air_ratio X / peak_spd N / grapple_ok A / slide_ok B / zipline_ok C / bhop_ok D / wall_scrape E / wall_kick F`（30s 一条，看 peak_spd 是否站上 550+、wall_kick 是否连涨）
 
 ## 真人 MVP 探针
