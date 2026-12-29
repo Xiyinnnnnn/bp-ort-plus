@@ -79,6 +79,7 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 
 | 版本 | 主要内容 |
 |---|---|
+| v7.14 | 反哨戒炮塔 + 连杀王/刷分王全局仇恨：① 解包 `englishclient_frontend…_dir.vpk → scripts/vscripts/sh_consts.gnut` 拿消耗战分值真值（GRUNT 10 / SPECTRE 15 / STALKER 20 / AIR_DRONE 10 / PROWLER 10 / SENTRYTURRET 10 / SUPER_SPECTRE 50 / MEGATURRET 50 / BOSS 100，铁驭 10、泰坦 50 走 `AT_PlayerTryStealBonusPoints` 的 PILOT_MIN/TITAN_MIN）；② gnut 新增 `px:idx:kills:deaths:score:team;` token，score 直接读引擎 `GetPlayerGameStat(PGS_ASSAULT_SCORE)`（**本局累计不衰减 → 仇恨持续全局**）；③ 新 `v714_aggro.rs`：KD 分档 k≥8&kd≥3→×1.9 / ≥6&≥2.2→×1.55 / ≥4&≥1.5→×1.25（连杀王），score≥100 且 ≥同队平均×1.35→×1.45（刷分王），铁驭 `aggro_pick_target` 与泰坦 `pick_highest_threat_target_ex_v714` 基础威胁分统一乘该乘数 → 全队集火；泰坦「>1100u 普通铁驭清零」护栏对仇恨目标开例外；`aggro_lane_v58` 的 bounty/revenge 放开小兵；④ 反炮塔：新 `v714_turret.rs` 铁驭侧接管（射程 2000u = `aisettings/npc_turret_sentry.txt` 的 `maxEnemyDist` 真值，`view_rate≥0.98` 才开火，瞄本体 + 点射节奏 + `human_combat_move` 横移，600u 内有敌铁驭让位）；泰坦侧新 `ThreatEntityKind::EnemySentryTurret` base 62（≥泰坦一半 55，普通敌人泰坦 110 / 铁驭 78）|
 | v7.13 | 压枪改武器脚本真值 + 拟人化：① 解包 vpk `scripts/weapons/mp_weapon_*.txt`（65 把）+ `springs.txt`（27 根弹簧），每发 kick = `(base+random×0.5)×0.5×(soft+hard)×0.5×(hip_min+hip_max)`，稳态后坐 = `射速×|kick|/damping`；建 27 把铁驭武器真值表（r97 0.02° / car 0.07° / wingman 0.60° / 半自动手枪 0.44° / 狙击 0.27° / EVA-8 0.16°）；② 旧代码 ±7°/±14° 钳位**从未生效**（真值只有 0.02~0.6°），改为 `钳位 = 稳态×1.8`、下限 0.20°；③ **压枪拟人化**（不能像挂）：只压 72% / 80ms 一阶滞后 / 0.25° 死区（SMG 那点后坐手不动）/ ±12% 力度抖动 |
 | v7.12 | 真命中盒：① 解包 `englishclient_mp_common.bsp.pak000_dir.vpk` → `models/humans/pilots/pilot_*.mdl`（MDL v53，hitbox 表 68B/条），5 个铁驭模型一致：头 60.34~71.70（中心 66.02）、颈/上胸 50.40~62.27、胸 39.37~50.51、全身 −0.89~71.70、眼 64.0 → **引擎 origin 在眼高附近，故偏移 = 实测高度−64：头 +2.0 / 胸 −19.0 / 散弹 −28.5**（此前写的头 56u/胸 36u 其实是脖子和腹部，枪线从头顶飞过）；② 运行时每 0.5s trace 实测目标盒顶/盒底/头盒区间，蹲滑自动跟随；③ 散弹打点取实测盒 47%、头部瞄准取实测头盒中心、默认盒 62% 不越头下沿；④ 散弹射程门 620u；⑤ snap 窗口 18°/10° → 9°/6° |
 | v7.11 | 散弹/预瞄修正：① 散弹打点压到 28u（胸腹）、垂直预判 ×0.25、水平预判 ×1.35；② 预热转头 0→14° 线性（消除「呆住→猛甩」）、受击急转上限 420/380 → 330/300°/s；③ 丢视野 3s 内预瞄最后目击点（胸 +36u）并前推 ≤0.55s |
@@ -113,7 +114,7 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 | v5.3.2 | 泰坦墙角脱困：4 向墙距 + V 型墙角口袋 + 门口拉扯 |
 | v5.3.1 | 首个公开版：相对上游的隐私清理、个人路径改相对 + `TF2BOT_MOBILITY_DIR`、ConVar 默认值修复 |
 
-判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 ` / `TF2BOT v5.8 ` / `TF2BOT v5.8.1 ` / `TF2BOT v5.9 ` / `TF2BOT v6.0 ` / `TF2BOT v6.2 ` / `TF2BOT v6.3 ` / `TF2BOT v6.9 ` / `TF2BOT v6.11 ` / `TF2BOT v7.5 ` / `TF2BOT v7.6 ` / `TF2BOT v7.7 ` / `TF2BOT v7.8 ` / `TF2BOT v7.9 ` / `TF2BOT v7.11 ` / `TF2BOT v7.12 ` / `TF2BOT v7.13 `（900ms~1s 限频，写入 `R2Northstar/logs/nslog*.txt`）。
+判活串统一前缀：`TF2BOT v5.7 ` / `TF2BOT v5.7.2 ` / `TF2BOT v5.7.3 ` / `TF2BOT v5.8 ` / `TF2BOT v5.8.1 ` / `TF2BOT v5.9 ` / `TF2BOT v6.0 ` / `TF2BOT v6.2 ` / `TF2BOT v6.3 ` / `TF2BOT v6.9 ` / `TF2BOT v6.11 ` / `TF2BOT v7.5 ` / `TF2BOT v7.6 ` / `TF2BOT v7.7 ` / `TF2BOT v7.8 ` / `TF2BOT v7.9 ` / `TF2BOT v7.11 ` / `TF2BOT v7.12 ` / `TF2BOT v7.13 ` / `TF2BOT v7.14 `（900ms~1s 限频，写入 `R2Northstar/logs/nslog*.txt`）。
 
 - v5.8 / v5.8.1：`kf: n= seq= bounty=`、`aggro: pilot|titan bot= tgt= bonus= flags=`、`lane: bot= cur= risk= -> best=`、`titan_lane: bot= cur= risk= -> best=`
 - v5.9：`iron_hit: evade= retreat= jump= crouch= tact= preaim= vis= yaw=`、`titan_react: preaim= shield= dash= smoke= melee= rear= behind= yaw=`
@@ -121,7 +122,7 @@ Tone / 北极星 保持原站位剧本，不吃「反站桩绕后」改走位，
 - v6.2：`pilot: w= preaim= pitch= longgun= back= sidearm= clump= air_jump= slide= overhead= vis= dist= speed=`、`sidearm_switch: w= dist= hp=`、`titan_preaim: pitch= cue= vis=`
 - v6.3：`frag: pitch= yaw= cook= fly= dist=`（空爆解算，1s 限频）
 - v6.9：`fragboost: spd= hp= yaw=`（捏雷加速）
-- v7.x：`TF2BOT v7.7 aim:`、`TF2BOT v7.6 hazard:`、`TF2BOT v7.6 tick_shoot:`、`TF2BOT v7.6 tick_melee:`、`TF2BOT v7.6 melee_kill:`、`TF2BOT v7.5 grapple-melee:`、`TF2BOT v7.9 gravstar boost:`、`TF2BOT v7.11 jumpgate:`、`TF2BOT v7.8 fire:`（射速档/锥角/视距/残血门）、`TF2BOT v7.9 duel:`（刚枪机动）、`TF2BOT v7.12 box:`（实测命中盒 top/bot/head/grp）、`TF2BOT v7.13 recoil:`（武器真值钳位 + 拟人压枪参数）
+- v7.x：`TF2BOT v7.7 aim:`、`TF2BOT v7.6 hazard:`、`TF2BOT v7.6 tick_shoot:`、`TF2BOT v7.6 tick_melee:`、`TF2BOT v7.6 melee_kill:`、`TF2BOT v7.5 grapple-melee:`、`TF2BOT v7.9 gravstar boost:`、`TF2BOT v7.11 jumpgate:`、`TF2BOT v7.8 fire:`（射速档/锥角/视距/残血门）、`TF2BOT v7.9 duel:`（刚枪机动）、`TF2BOT v7.12 box:`（实测命中盒 top/bot/head/grp）、`TF2BOT v7.13 recoil:`（武器真值钳位 + 拟人压枪参数）、`TF2BOT v7.14 turret:`（铁驭拆炮塔 pilot/ent/d）、`TF2BOT v7.14 bounty:`（全局仇恨表 n/hot/top=idx:mult:kd:k:d:score:tag）
 - v6.11：`mob: air_ratio X / peak_spd N / grapple_ok A / slide_ok B / zipline_ok C / bhop_ok D / wall_scrape E / wall_kick F`（30s 一条，看 peak_spd 是否站上 550+、wall_kick 是否连涨）
 
 ## 真人 MVP 探针
