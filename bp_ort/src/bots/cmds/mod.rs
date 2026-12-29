@@ -53,7 +53,8 @@ pub(super) mod v60_apply;
 pub(super) mod v62_apply;
 pub(super) mod v63_apply;
 pub(super) mod mobility_v7; // v7.0 铁驭机动单一权威
-pub(super) mod v73_apply; // v7.3 射速上限/半自动点射/压枪/预瞄区满火力/远距受击/扎堆禁蹲
+pub(super) mod v73_apply;
+pub(super) mod v75_apply; // v7.5 距离精度 / 真值破片雷空爆 / 被狙复仇雷 // v7.3 射速上限/半自动点射/压枪/预瞄区满火力/远距受击/扎堆禁蹲
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);
@@ -298,6 +299,10 @@ pub(super) fn get_cmd(
             // v7.3 远距受击转向 + 扎堆(>=3)禁蹲散开 (在混合器之后: 直接改最终视角/move_)
             if !v55_active && !v57_active {
                 v73_apply::pilot_tick_and_apply_v73(&mut cmd, player, &helper, local_data);
+            }
+            // v7.5 被狙复仇: 记仇 → 贴近 → 空爆破片雷 (持久: 复活不丢)
+            if !v55_active && !v57_active {
+                v75_apply::sniper_grudge_tick(&mut cmd, player, &helper, local_data);
             }
             // v5.4 (参考包 community_taunts): 击杀后社区嘲讽 —— 必须排在所有机动/战斗/Layer0/蓄力之后覆写
             if !v55_active && !v57_active {

@@ -378,6 +378,12 @@ pub(super) struct BotData {
     v74_prev_t: f32,
     v74_clamp_n: u32,
     v74_clamp_log_next: f32,
+    // ---- v7.5 距离精度 / 破片雷真值 / 被狙复仇 ----
+    v75_grudge_idx: u32,
+    v75_grudge_pos: Vector3,
+    v75_grudge_until: f32,
+    v75_throw_next: f32,
+    v75_log_next: f32,
 }
 
 #[derive(Debug)]

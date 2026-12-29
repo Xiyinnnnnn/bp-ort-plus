@@ -532,7 +532,36 @@ pub(crate) fn basic_combat(
                     );
                     let (cf, _) = view_rate(helper, origin, probe, player, false);
                     let clearance = cf * 140.;
-                    if let Some((yaw, pitch, cook)) = solve_grenade_ballistics(
+                    // v7.5 真值破片雷: V0=1100 / fuse=3.25 / g=750 / pitch+8° / 继承自身速度
+                    if oname == "mp_weapon_frag_grenade" && clearance >= 140. {
+                        let eye = origin + Vector3::new(0., 0., 64.);
+                        let mut ovv = Vector3::ZERO;
+                        let own_v = get_velocity_vector(helper, player, &mut ovv);
+                        let up = eye + Vector3::new(0., 0., 620.);
+                        let (ucf, _) = view_rate(helper, eye, up, player, false);
+                        if let Some(sol) = super::v75_apply::solve_frag_airburst(
+                            eye,
+                            tp + Vector3::new(0., 0., 40.),
+                            own_v,
+                            ucf * 620.,
+                        ) {
+                            let aim = Vector3::new(sol.pitch_deg, sol.yaw_deg, 0.);
+                            cmd.world_view_angles = aim;
+                            cmd.buttons |= Action::OffHand0 as u32;
+                            local_data.grenade_aim = aim;
+                            local_data.grenade_hold_until = now_ab + sol.cook_s;
+                            local_data.ordnance_next = now_ab + sol.cook_s + 1.6;
+                            did = true;
+                            log::info!(
+                                "TF2BOT v7.5 frag_airburst: t={:.2} cook={:.2} pitch={:.1} yaw={:.1}",
+                                sol.t_fly,
+                                sol.cook_s,
+                                sol.pitch_deg,
+                                sol.yaw_deg
+                            );
+                        }
+                    }
+                    if !did && let Some((yaw, pitch, cook)) = solve_grenade_ballistics(
                         origin,
                         tp,
                         tvel,
@@ -1688,7 +1717,8 @@ pub(super) fn human_aim(
     let amp = amp
         * if spraying { 0.70 } else { 1.0 }
         * if local_data.v73_zone { 0.75 } else { 1.0 }
-        * mood.amp_scale; // v7.4 马枪窗 ×2.1 / 运气好窗 ×0.42
+        * mood.amp_scale // v7.4 马枪窗 ×2.1 / 运气好窗 ×0.42
+        * super::v75_apply::accuracy_scale(wc, distance3(origin, target)).1; // v7.5 距离精度
 
     let raw_desired = desired; // v3.8 开火锥角用无噪声真实目标角
     let t = now + local_data.aim_phase;
@@ -1845,6 +1875,7 @@ pub(super) fn human_aim(
             * v63_preaim.0
             * if zone { 0.80 } else { 1.0 }
             * mood.cone_scale
+            * super::v75_apply::accuracy_scale(wc, distance3(origin, target)).0
             * if suppress { 2.2 } else { 1.0 }
     };
 
