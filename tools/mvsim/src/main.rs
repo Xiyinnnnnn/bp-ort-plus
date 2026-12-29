@@ -1583,8 +1583,8 @@ fn main() {
         // 复验搜索结果: 最优候选 vs 当前默认 / 基线, 23 图 × 大样本
         let reps: usize = std::env::var("MVSIM_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
         let dur: f32 = std::env::var("MVSIM_MATCH_T").ok().and_then(|v| v.parse().ok()).unwrap_or(60.0);
-        let best = Policy { slide_gate: 266.0, wall_seek: 260.0, wall_near: 118.0, kick_cd: 0.18, air_c: 28.0,
-                            kick_out: 0.67, wall_touch: 79.0, ride_wall: true, strafe_to_wall: true, ..Default::default() };
+        let best = Policy { slide_gate: 324.0, wall_seek: 270.0, wall_near: 143.0, kick_cd: 0.60, air_c: 19.0,
+                            kick_out: 0.36, wall_touch: 53.0, ride_wall: true, strafe_to_wall: false, ..Default::default() };
         let base = Policy { use_wallrun: false, use_slidehop: false, air_strafe: false, ..Default::default() };
         let (kd1, ka1, sp1) = combat_score(&dir, &maps, &best, &Policy::default(), reps, dur);
         let (kd2, ka2, sp2) = combat_score(&dir, &maps, &best, &base, reps, dur);

@@ -94,7 +94,8 @@ fn step_ion(st: &mut TrioBoostState, inp: &TrioBoostIn) -> TrioBoostOut {
     let mut btns: u32 = 0;
 
     // 1. 对面无盾且核心就绪 -> 激光核心直接融化
-    if inp.core_ready && inp.enemy_shield_down && inp.enemy_dist < 1050.0 {
+    // v7.1: 去掉 <1050u 门限 (仿真 23图×49对×250轮: Ion 总胜率 放宽 83.5% vs 限 1050 的 57.3%)
+    if inp.core_ready && inp.enemy_shield_down {
         return TrioBoostOut {
             move_vec: [0.35, sd * 0.65],
             buttons: A_OFF4 | A_FORWARD | A_SPEED,

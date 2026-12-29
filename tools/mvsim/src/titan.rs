@@ -36,7 +36,7 @@ pub struct TitanCls {
     pub hp: f32, pub shield: f32, pub doom: f32,
     pub sprint: f32, pub accel: f32,
     pub dodge_v: f32, pub dodge_t: f32, pub dodge_drain: f32, pub dodge_delay: f32, pub dodge_interval: f32,
-    pub regen: f32, pub melee_dmg: f32, pub melee_r: f32,
+    pub regen: f32, pub melee_dmg: f32, pub melee_r: f32, pub melee_cd: f32,
     pub w: TW,
 }
 
@@ -71,17 +71,29 @@ const P_NEAR_ORBIT: f32 = 520.0;      // engage_dist < 520 → mode 2 绕柱
 // Scorch Flame Core: damage_near_value_titanarmor 4500 (charge_wave_max_count 15, step 120) → 一次性 4500
 // Tone Salvo Core: ammo_clip_size 30 × damage 120 / core_duration 2.0 → dps 1800 × 2.0s
 // Legion Smart Core(siege_mode): fire_rate 30 × predator 基础块 100 / core_duration 12.0 → dps 3000 × 12s
-// Northstar Flight Core / Ronin Sword Core / Monarch Upgrade: 缺少每发/每挥的真值 → 不建模 (0)
-pub struct Core { pub dur: f32, pub dps: f32, pub burst: f32 }
+// Northstar Flight Core: mp_titancore_flight_core.txt core_duration 6.0 × mp_titanweapon_flightcore_rockets.txt
+//   MP_BASE fire_rate 12.0/s × damage_near_value_titanarmor 300 → dps 3600 × 6.0s
+// Ronin Sword Core(shift_core): core_duration 12.0, fire_rate 0(无射击伤害);
+//   melee_titan_sword.txt Mods.super_charged melee_damage ++1400 → 核心期间剑 +1400
+// Monarch Upgrade Core: 纯升级无直接伤害 → 如实 0(不是缺口)
+pub struct Core { pub dur: f32, pub dps: f32, pub burst: f32, pub melee_add: f32 }
 pub const CORES: [Core; 7] = [
-    Core { dur: 3.5, dps: 3250.0, burst: 0.0 },   // Ion
-    Core { dur: 0.5, dps: 0.0, burst: 4500.0 },   // Scorch
-    Core { dur: 0.0, dps: 0.0, burst: 0.0 },      // Northstar (缺每发真值)
-    Core { dur: 0.0, dps: 0.0, burst: 0.0 },      // Ronin (缺挥速真值)
-    Core { dur: 2.0, dps: 1800.0, burst: 0.0 },   // Tone
-    Core { dur: 12.0, dps: 3000.0, burst: 0.0 },  // Legion
-    Core { dur: 0.0, dps: 0.0, burst: 0.0 },      // Monarch
+    Core { dur: 3.5, dps: 3250.0, burst: 0.0, melee_add: 0.0 },   // Ion Laser Core
+    Core { dur: 0.5, dps: 0.0, burst: 4500.0, melee_add: 0.0 },   // Scorch Flame Core
+    Core { dur: 6.0, dps: 3600.0, burst: 0.0, melee_add: 0.0 },   // Northstar Flight Core (12/s × 300)
+    Core { dur: 12.0, dps: 0.0, burst: 0.0, melee_add: 1400.0 },  // Ronin Sword Core (剑 800+1400)
+    Core { dur: 2.0, dps: 1800.0, burst: 0.0, melee_add: 0.0 },   // Tone Salvo Core
+    Core { dur: 12.0, dps: 3000.0, burst: 0.0, melee_add: 0.0 },  // Legion Smart Core
+    Core { dur: 0.0, dps: 0.0, burst: 0.0, melee_add: 0.0 },      // Monarch (Upgrade, 无直接伤害)
 ];
+fn core_dist_gate() -> f32 {
+    static G: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("MVSIM_CORE_DIST").ok().and_then(|v| v.parse().ok()).unwrap_or(1e9))
+}
+fn core_hp_gate() -> f32 {
+    static G: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *G.get_or_init(|| std::env::var("MVSIM_CORE_HP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0))
+}
 fn core_on() -> bool { std::env::var("MVSIM_NOCORE").is_err() }   // 默认开核心: 实战没人不开核心
 
 // ---- 7 台泰坦: 底盘真值 + 主武器真值 ----
@@ -89,49 +101,49 @@ pub const TITANS: [TitanCls; 7] = [
     // Ion — Atlas (titan_atlas_stickybomb.set: drain 100, regen 16.66); Splitter Rifle(particle_accelerator.txt)
     TitanCls { name: "Ion", chassis: "Atlas", brawler: false, hp: 10000.0, shield: 2500.0, doom: 2500.0,
         sprint: 380.0, accel: 900.0, dodge_v: 700.0, dodge_t: 0.2, dodge_drain: 100.0, dodge_delay: 0.2,
-        dodge_interval: 0.3, regen: 16.66, melee_dmg: 500.0, melee_r: 280.0,
+        dodge_interval: 0.3, regen: 16.66, melee_dmg: 500.0, melee_r: 280.0, melee_cd: 0.8,
         w: TW { name: "SplitterRifle", dmg_tn: 80.0, dmg_tf: 60.0, near_d: 1000.0, far_d: 1700.0,
                 dmg_pn: 25.0, dmg_pf: 20.0, splash_t: 0.0, splash_p: 0.0,
                 rof: 9.0, clip: 40.0, reload: 4.0, spread: 0.75, charge: 0.0, bolts: 3.0, aps: 3.0 } },
     // Scorch — Ogre (drain 100, regen 10); 主武器脚本 mp_titanweapon_xo16_shorty.txt 是 #base xo16 的 stub → 只能用继承值
     TitanCls { name: "Scorch", chassis: "Ogre", brawler: true, hp: 12500.0, shield: 2500.0, doom: 2500.0,
         sprint: 310.0, accel: 380.0, dodge_v: 600.0, dodge_t: 0.2, dodge_drain: 100.0, dodge_delay: 0.2,
-        dodge_interval: 0.3, regen: 10.0, melee_dmg: 500.0, melee_r: 280.0,
+        dodge_interval: 0.3, regen: 10.0, melee_dmg: 500.0, melee_r: 280.0, melee_cd: 0.8,
         w: TW { name: "ThermiteLauncher(stub→xo16)", dmg_tn: 120.0, dmg_tf: 100.0, near_d: 1200.0, far_d: 2000.0,
                 dmg_pn: 100.0, dmg_pf: 50.0, splash_t: 0.0, splash_p: 50.0,
                 rof: 12.0, clip: 30.0, reload: 2.6, spread: 0.4, charge: 0.0, bolts: 1.0, aps: 1.0 } },
     // Northstar — Stryder (drain 50, regen 10); sniper.txt
     TitanCls { name: "Northstar", chassis: "Stryder", brawler: false, hp: 7500.0, shield: 2500.0, doom: 2500.0,
         sprint: 400.0, accel: 1000.0, dodge_v: 800.0, dodge_t: 0.1, dodge_drain: 50.0, dodge_delay: 0.2,
-        dodge_interval: 0.3, regen: 10.0, melee_dmg: 500.0, melee_r: 280.0,
+        dodge_interval: 0.3, regen: 10.0, melee_dmg: 500.0, melee_r: 280.0, melee_cd: 0.8,
         w: TW { name: "PlasmaRailgun", dmg_tn: 250.0, dmg_tf: 250.0, near_d: 800.0, far_d: 3000.0,
                 dmg_pn: 250.0, dmg_pf: 250.0, splash_t: 0.0, splash_p: 0.0,
                 rof: 0.9, clip: 6.0, reload: 2.0, spread: 0.0, charge: 1.65, bolts: 1.0, aps: 1.0 } },
-    // Ronin — Stryder (drain 50, regen 10); leadwall.txt; 剑 625
+    // Ronin — Stryder (drain 50, regen 10); leadwall.txt; 剑 MP 800(SP 625 无效)
     TitanCls { name: "Ronin", chassis: "Stryder", brawler: true, hp: 7500.0, shield: 2500.0, doom: 2500.0,
         sprint: 400.0, accel: 1000.0, dodge_v: 800.0, dodge_t: 0.1, dodge_drain: 50.0, dodge_delay: 0.2,
-        dodge_interval: 0.3, regen: 10.0, melee_dmg: 625.0, melee_r: 325.0,
+        dodge_interval: 0.3, regen: 10.0, melee_dmg: 800.0, melee_r: 325.0, melee_cd: 0.9,
         w: TW { name: "Leadwall", dmg_tn: 100.0, dmg_tf: 75.0, near_d: 600.0, far_d: 1000.0,
                 dmg_pn: 60.0, dmg_pf: 25.0, splash_t: 0.0, splash_p: 0.0,
                 rof: 2.5, clip: 4.0, reload: 2.25, spread: 0.0, charge: 0.0, bolts: 1.0, aps: 1.0 } },
     // Tone — Atlas (drain 100, regen 16.66); sticky_40mm.txt
     TitanCls { name: "Tone", chassis: "Atlas", brawler: false, hp: 10000.0, shield: 2500.0, doom: 2500.0,
         sprint: 380.0, accel: 900.0, dodge_v: 700.0, dodge_t: 0.2, dodge_drain: 100.0, dodge_delay: 0.2,
-        dodge_interval: 0.3, regen: 16.66, melee_dmg: 500.0, melee_r: 280.0,
+        dodge_interval: 0.3, regen: 16.66, melee_dmg: 500.0, melee_r: 280.0, melee_cd: 0.8,
         w: TW { name: "40mmTracker", dmg_tn: 330.0, dmg_tf: 330.0, near_d: 1500.0, far_d: 3000.0,
                 dmg_pn: 200.0, dmg_pf: 200.0, splash_t: 200.0, splash_p: 75.0,
                 rof: 1.75, clip: 12.0, reload: 3.0, spread: 0.1, charge: 0.0, bolts: 1.0, aps: 1.0 } },
     // Legion — Ogre (drain 100, regen 10); predator_cannon.txt
     TitanCls { name: "Legion", chassis: "Ogre", brawler: false, hp: 12500.0, shield: 2500.0, doom: 2500.0,
         sprint: 310.0, accel: 380.0, dodge_v: 600.0, dodge_t: 0.2, dodge_drain: 100.0, dodge_delay: 0.2,
-        dodge_interval: 0.3, regen: 10.0, melee_dmg: 500.0, melee_r: 280.0,
+        dodge_interval: 0.3, regen: 10.0, melee_dmg: 500.0, melee_r: 280.0, melee_cd: 0.8,
         w: TW { name: "PredatorCannon", dmg_tn: 100.0, dmg_tf: 72.0, near_d: 1200.0, far_d: 1800.0,
                 dmg_pn: 35.0, dmg_pf: 25.0, splash_t: 0.0, splash_p: 0.0,
                 rof: 15.0, clip: 100.0, reload: 4.6, spread: 3.4, charge: 0.0, bolts: 1.0, aps: 1.0 } },
     // Monarch — Atlas (pas_mobility_dash_capacity: drain 50, regen 8.33); xo16.txt
     TitanCls { name: "Monarch", chassis: "Atlas", brawler: false, hp: 10000.0, shield: 2500.0, doom: 2500.0,
         sprint: 380.0, accel: 900.0, dodge_v: 700.0, dodge_t: 0.2, dodge_drain: 50.0, dodge_delay: 0.2,
-        dodge_interval: 0.3, regen: 8.33, melee_dmg: 500.0, melee_r: 280.0,
+        dodge_interval: 0.3, regen: 8.33, melee_dmg: 500.0, melee_r: 280.0, melee_cd: 0.8,
         w: TW { name: "XO16", dmg_tn: 120.0, dmg_tf: 100.0, near_d: 1200.0, far_d: 2000.0,
                 dmg_pn: 100.0, dmg_pf: 50.0, splash_t: 0.0, splash_p: 50.0,
                 rof: 12.0, clip: 30.0, reload: 2.6, spread: 0.4, charge: 0.0, bolts: 1.0, aps: 1.0 } },
@@ -230,7 +242,7 @@ struct Tel {
     ammo: f32, reload_t: f32, last_shot: f32, charge_start: f32,
     energy: f32, dash_cd: f32, dash_end: f32, dash_x: f32, dash_y: f32,
     shots: f32, hits: f32, dmg: f32, dashes: f32, doomed: bool,
-    core_ready: bool, core_t: f32,
+    core_ready: bool, core_t: f32, melee_cd: f32,
 }
 
 impl Tel {
@@ -239,7 +251,7 @@ impl Tel {
               ammo: c.w.clip, reload_t: 0.0, last_shot: -9.0, charge_start: -1.0,
               energy: 100.0, dash_cd: 0.0, dash_end: 0.0, dash_x: 0.0, dash_y: 0.0,
               shots: 0.0, hits: 0.0, dmg: 0.0, dashes: 0.0, doomed: false,
-              core_ready: core_on(), core_t: 0.0 }
+              core_ready: core_on(), core_t: 0.0, melee_cd: 0.0 }
     }
     fn speed(&self) -> f32 { (self.vx * self.vx + self.vy * self.vy).sqrt() }
 }
@@ -291,7 +303,9 @@ fn tstep(g: &Geom, u: &mut Tel, c: &TitanCls, tx: f32, ty: f32, t: f32, dt: f32,
     else if walkable(g, u.x, u.y, u.x, ny) { u.y = ny; u.vx = 0.0; }
     else { u.vx = 0.0; u.vy = 0.0; }
     if t >= u.dash_end + c.dodge_delay { u.energy = (u.energy + c.regen * dt).min(100.0); }
-    let want_melee = d < MELEE_DIST;
+    // 近战冷却: 拳 melee_attack_animtime 0.8 / 剑 0.9 (原实现每帧可打 → 500*60 dps 失真)
+    let want_melee = d < MELEE_DIST && t >= u.melee_cd;
+    if want_melee { u.melee_cd = t + c.melee_cd; }
     let _ = rng;
     (d, if want_melee { 1.0 } else { 0.0 })
 }
@@ -376,6 +390,7 @@ pub fn titan_duel(g: &Geom, keys: &[(i32, i32)], ca: &TitanCls, cb: &TitanCls,
     let mut a = Tel::new(pa.0, pa.1, ca);
     let mut b = Tel::new(pb.0, pb.1, cb);
     let d0 = ((pa.0 - pb.0).powi(2) + (pa.1 - pb.1).powi(2)).sqrt();
+    let cgate = core_dist_gate(); let hgate = core_hp_gate();
     let mut t = 0.0f32;
     let mut vis = true; let mut next_vis = 0.0f32;
     let mut win = 2u8; let mut t_ttk = 0.0f32;
@@ -389,11 +404,11 @@ pub fn titan_duel(g: &Geom, keys: &[(i32, i32)], ca: &TitanCls, cb: &TitanCls,
             for (u, c) in [(&mut a, 0usize), (&mut b, 1usize)] {
                 let _ = (u, c);
             }
-            if a.core_ready && CORES[crate::titan::tid_of(ca)].dur + CORES[tid_of(ca)].burst > 0.0 {
+            if a.core_ready && d < cgate && a.hp <= hgate * a.hp0 && CORES[crate::titan::tid_of(ca)].dur + CORES[tid_of(ca)].burst > 0.0 {
                 a.core_ready = false; a.core_t = CORES[tid_of(ca)].dur;
                 b.hp -= CORES[tid_of(ca)].burst; b.last_dmg = t;
             }
-            if b.core_ready && CORES[tid_of(cb)].dur + CORES[tid_of(cb)].burst > 0.0 {
+            if b.core_ready && d < cgate && b.hp <= hgate * b.hp0 && CORES[tid_of(cb)].dur + CORES[tid_of(cb)].burst > 0.0 {
                 b.core_ready = false; b.core_t = CORES[tid_of(cb)].dur;
                 a.hp -= CORES[tid_of(cb)].burst; a.last_dmg = t;
             }
@@ -410,8 +425,14 @@ pub fn titan_duel(g: &Geom, keys: &[(i32, i32)], ca: &TitanCls, cb: &TitanCls,
             if da > 0.0 { b.hp -= da; b.last_dmg = t; }
             let db = tfire_titan(&mut b, cb, d, sa_, skb, t, vis, rng);
             if db > 0.0 { a.hp -= db; a.last_dmg = t; }
-            if melee_a > 0.5 { b.hp -= ca.melee_dmg; b.last_dmg = t; }
-            if melee_b > 0.5 { a.hp -= cb.melee_dmg; a.last_dmg = t; }
+            if melee_a > 0.5 {
+                let add = if a.core_t > 0.0 { CORES[tid_of(ca)].melee_add } else { 0.0 };
+                b.hp -= ca.melee_dmg + add; b.last_dmg = t;
+            }
+            if melee_b > 0.5 {
+                let add = if b.core_t > 0.0 { CORES[tid_of(cb)].melee_add } else { 0.0 };
+                a.hp -= cb.melee_dmg + add; a.last_dmg = t;
+            }
         }
         for (u, c) in [(&mut a, ca), (&mut b, cb)] {
             if u.hp > 0.0 && t - u.last_dmg > TITAN_REGEN_DELAY && u.hp < u.hp0 {

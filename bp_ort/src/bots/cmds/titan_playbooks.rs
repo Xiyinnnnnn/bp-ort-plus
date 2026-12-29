@@ -129,8 +129,17 @@ pub fn step_playbook(st: &mut PbState, inp: &PbIn) -> PbOut {
         st.strafe_dir = if (inp.seed & 1) == 0 { 1.0 } else { -1.0 };
     }
 
-    // 通用: 核就绪直接开大 (帝王升级单独处理)
-    if inp.core_ready && inp.enemy_dist < 1050.0 && (inp.hp_ratio > 0.25 || inp.enemy_dist < 620.0) {
+    // v7.1 核心时机按超大杯仿真标定 (big/gate_inf|gate_1500|gate_1050|gate_600|gate_600hp55.log,
+    //   23图 × 49对 × 250轮 = 281,750 场/组):
+    //   Northstar(exact 66.4@∞ vs 57.3@1050) / Legion(99.8@∞ vs 90.3@1050) 是持续 dps 核心 → 到位即开, 不再限 1050u
+    //   Tone(53.6@hp<0.55&<820 vs 33.6@∞) Salvo 2s 需要窗口 → 收紧到残血+近距
+    //   其余保持原判据 (Monarch 只有升级核心, 无直接伤害)
+    let core_ok = match inp.class {
+        TC::Northstar | TC::Legion => true,
+        TC::Tone => inp.hp_ratio < 0.55 && inp.enemy_dist < 820.0,
+        _ => inp.enemy_dist < 1050.0 && (inp.hp_ratio > 0.25 || inp.enemy_dist < 620.0),
+    };
+    if inp.core_ready && core_ok {
         btns |= A_OFF4;
         if inp.class == TC::Monarch && st.monarch_cores < 3 {
             st.monarch_cores += 1;
