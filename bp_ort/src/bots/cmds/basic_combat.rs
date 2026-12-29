@@ -895,12 +895,15 @@ pub(crate) fn basic_combat(
             cmd.world_view_angles.z = 0.;
 
             // 开火纪律: 准星压进锥角之前不扣扳机 + v7.3 节拍门 (半自动点射 / 连射满占空)
+            let v77_fire_boost = super::v77_apply::hit_boost_active(local_data, helper.globals.curTime);
             let allow = can_fire
                 && (local_data.v73_fire_mode == super::v73_apply::FM_CHARGE
                     || super::v73_apply::fire_gate(
                         local_data,
                         helper.globals.curTime,
-                        local_data.v73_zone || super::v76_apply::is_spray_dist(local_data.v73_dist),
+                        local_data.v73_zone
+                            || super::v76_apply::is_spray_dist(local_data.v73_dist)
+                            || v77_fire_boost,
                     ));
             if !allow {
                 cmd.buttons &= !(Action::Attack as u32);
@@ -1626,13 +1629,28 @@ pub(super) fn human_aim(
         aim_point.y += tv.y * lt;
         aim_point.z += tv.z * lt * 0.6;
     }
+    // v7.7 受击爆发 (被打后 1.4s): 反应 ×0.55 / 噪声 ×0.50 / 锥角 ×1.35 / 跟枪 ×1.15 / 锁头
+    let v77_hit = !is_titan && super::v77_apply::hit_boost_active(local_data, now);
     // v7.4 情绪窗: 马枪 / 运气好那一下抬到头部 56u
     let mood = if is_titan {
         super::v73_apply::AimMood::default()
     } else {
-        super::v73_apply::aim_mood(now, local_data.edict as u32)
+        // v7.7: 默认胸口 36u / 头 56u 打点窗 (受击爆发整段锁头)
+        super::v77_apply::aim_mood_v77(now, local_data.edict as u32, v77_hit)
     };
     aim_point.z += mood.head_u;
+    if !is_titan && now >= local_data.v77_log_next {
+        local_data.v77_log_next = now + 1.5;
+        log::info!(
+            "TF2BOT v7.7 aim: hit_boost={} head_u={:.0} amp={:.2} cone={:.2} dist={:.0} mood_amp={:.2}",
+            v77_hit as u8,
+            mood.head_u,
+            mood.amp_scale,
+            mood.cone_scale,
+            distance3(origin, target),
+            mood.amp_scale
+        );
+    }
     let exact = look_at(origin, aim_point);
 
     if local_data.aim_target_idx != target_idx {
@@ -1686,7 +1704,10 @@ pub(super) fn human_aim(
     }; // v3.8 削弱: 反应 0.18→0.30
     // v7.6 距离-反应曲线: 越近越快 (220u ×0.40 → 1200u+ ×1.0), 但最短仍 ~0.046s 不瞬锁
     let v76_dist = distance3(origin, target);
-    let reaction = reaction * super::v76_apply::react_scale_by_dist(v76_dist);
+    let reaction = reaction
+        * super::v76_apply::react_scale_by_dist(v76_dist)
+        * super::v77_apply::react_mult()
+        * if v77_hit { super::v77_apply::hit_react_mult() } else { 1.0 };
     if now - local_data.aim_target_since >= reaction {
         local_data.aim_goal = exact;
     }
@@ -1733,7 +1754,13 @@ pub(super) fn human_aim(
         * if local_data.v73_zone { 0.75 } else { 1.0 }
         * mood.amp_scale // v7.4 马枪窗 ×2.1 / 运气好窗 ×0.42
         * super::v75_apply::accuracy_scale(wc, distance3(origin, target)).1
-        * if is_titan { 1.0 } else { super::v76_apply::noise_scale_by_dist(v76_dist) }; // v7.6 越近瞄得越稳 // v7.5 距离精度
+        * if is_titan {
+            1.0
+        } else {
+            super::v76_apply::noise_scale_by_dist(v76_dist) // v7.6 越近瞄得越稳
+                * super::v77_apply::noise_mult() // v7.7 准度 +两档
+                * if v77_hit { super::v77_apply::hit_noise_mult() } else { 1.0 }
+        }; // v7.5 距离精度
 
     let raw_desired = desired; // v3.8 开火锥角用无噪声真实目标角
     let t = now + local_data.aim_phase;
@@ -1781,6 +1808,11 @@ pub(super) fn human_aim(
     if !is_titan {
         // v7.6 越近跟枪越快 (泼水中): 增益×1.35 → 跟得紧 = 更准
         k *= super::v76_apply::track_gain_scale_by_dist(v76_dist);
+    }
+    if !is_titan {
+        // v7.7 准度 +两档; 受击爆发再 ×1.15
+        k *= super::v77_apply::track_mult()
+            * if v77_hit { super::v77_apply::hit_track_mult() } else { 1.0 };
     }
     if fast_air {
         // v4.7.1: 高速空中目标跟踪增益打折 (旧 0.69) → v6.1 按空中散布惩罚缩放 (1.0 - 0.31*scale)
@@ -1898,6 +1930,8 @@ pub(super) fn human_aim(
             * mood.cone_scale
             * super::v75_apply::accuracy_scale(wc, distance3(origin, target)).0
             * super::v76_apply::fire_cone_scale_by_dist(v76_dist) // v7.6 越近越敢泼水(抢先手)
+            * super::v77_apply::cone_mult() // v7.7 准度 +两档
+            * if v77_hit { super::v77_apply::hit_cone_mult() } else { 1.0 } // v7.7 受击更早扣扳机
             * if suppress { 2.2 } else { 1.0 }
     };
 
@@ -3579,6 +3613,7 @@ pub(super) fn update_damage_react(
             local_data.react_delay = pr.pilot_hit_react_delay_min_s.min(0.04)
                 + thread_rng().gen_range(0. .. 0.05);
             local_data.v73_suppress_until = now + 0.9;
+            local_data.v77_boost_until = now + super::v77_apply::hit_boost_s(); // v7.7 受击爆发 1.4s
             local_data.react_until = now + 2.8;
         }
     }

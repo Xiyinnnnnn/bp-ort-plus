@@ -390,6 +390,9 @@ pub(super) struct BotData {
     v76_last_t: f32,
     v76_log_next: f32,
     v76_melee_log_next: f32,
+    // ---- v7.7 准度上调两档 / 胸头打点 / 受击爆发 ----
+    v77_boost_until: f32,
+    v77_log_next: f32,
 }
 
 #[derive(Debug)]
