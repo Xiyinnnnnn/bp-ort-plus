@@ -21,6 +21,7 @@ use crate::{
     utils::{get_net_var, get_weaponx_name, lookup_ent},
 };
 
+use super::basic_combat::pick_best_cover;
 use super::hazard_v55::evaluate_hazard_evasion;
 use super::v55_v56_apply::collect_enemy_hazards;
 use super::pilot_anti_titan_v57::{AntiTitanCtx, AntiTitanState};
@@ -159,7 +160,7 @@ pub(super) fn iron_tick_and_apply_v57(
     let mut any_active = false;
 
     // 最近敌方泰坦: (dist, pos, hp_ratio, 我能看见它)
-    let mut near_titan: Option<(f32, Vector3, f32, bool)> = None;
+    let mut near_titan: Option<(f32, Vector3, f32, bool, Option<TC>)> = None;
     for t in enemy_titan_iterator(helper, team) {
         let mut tv = Vector3::ZERO;
         let tp = unsafe { *t.get_origin(&mut tv) };
@@ -167,7 +168,7 @@ pub(super) fn iron_tick_and_apply_v57(
         if near_titan.map(|(bd, ..)| d < bd).unwrap_or(true) {
             let thr = (t.m_iHealth as f32 / t.m_iMaxHealth.max(1) as f32).clamp(0.0, 1.0);
             let los = trace_fraction_at_height(helper, player, origin, tp, 36.0) > 0.9;
-            near_titan = Some((d, tp, thr, los));
+            near_titan = Some((d, tp, thr, los, get_player_titan_class(t)));
         }
     }
     let nuke = nearest_nuke_threat(origin, team, helper);
@@ -182,7 +183,7 @@ pub(super) fn iron_tick_and_apply_v57(
             self_hp_ratio: hp_ratio,
             dash_ready: false,
             self_pos: [origin.x, origin.y, origin.z],
-            target_pos: near_titan.map(|(_, p, _, _)| [p.x, p.y, p.z]),
+            target_pos: near_titan.map(|(_, p, _, _, _)| [p.x, p.y, p.z]),
             target_is_titan: true,
             enemy_shield: EnemyShieldState::None,
             enemy_shield_up_sec: 0.0,
@@ -217,7 +218,17 @@ pub(super) fn iron_tick_and_apply_v57(
     let has_at = is_at_weapon(&secondary_name);
     let has_firestar = ordnance_name == "mp_weapon_thermite_grenade";
 
-    if let Some((td, tp, _, tlos)) = near_titan {
+    if let Some((td, tp, _, tlos, enemy_cls)) = near_titan {
+        // v7.2 反泰坦门控 (big/tp_v7core.log, 193.2 万场 23图×7泰坦×5武器×3档×800轮):
+        //   铁驭反杀率: Ronin 6.59% > Northstar 2.35% >> 其余五机 <=0.03% (Scorch/Monarch 0.00%)
+        //   武器: ChargeRifle 3.12% ≈ Archer 2.95% >> SMR 0.38% >> Thunderbolt 0.01% / MagLauncher 0.00%
+        //   → 只对 Ronin/Northstar 且手里是 ChargeRifle/Archer 才走反泰坦节奏, 其余场合不做(省得 0.5s 内被秒)
+        let at_worth = matches!(enemy_cls, Some(TC::Ronin) | Some(TC::Northstar));
+        let at_weapon_worth = matches!(
+            secondary_name.as_str(),
+            "mp_weapon_charge_rifle" | "mp_weapon_rocket_launcher"
+        );
+        if at_worth && at_weapon_worth {
         let dx = tp.x - origin.x;
         let dy = tp.y - origin.y;
         let hl = (dx * dx + dy * dy).sqrt().max(1.0);
@@ -225,7 +236,15 @@ pub(super) fn iron_tick_and_apply_v57(
         let (px, py) = (-uy, ux); // 侧向
         let side = if local_data.strafe_dir >= 0.0 { 1.0 } else { -1.0 };
         // 未接: 真正的掩体点 (`pick_best_cover` 是 private) → 用「背离敌泰坦」当缩回方向
-        let retreat = [-ux, -uy];
+        // v7.2 掩体: 用 pick_best_cover 找真掩体点 (rare10m: 铁驭平均露头 89.5% → 直线后退等于露头)
+        let retreat: [f32; 2] = match pick_best_cover(helper, player, origin, tp, true) {
+            Some(c) => {
+                let (cx, cy) = (c.x - origin.x, c.y - origin.y);
+                let l = (cx * cx + cy * cy).sqrt().max(1.0);
+                [cx / l, cy / l]
+            }
+            None => [-ux, -uy],
+        };
         let out = local_data.v57_anti_titan.tick(AntiTitanCtx {
             now,
             is_titan: false,
@@ -276,6 +295,7 @@ pub(super) fn iron_tick_and_apply_v57(
                     out.fire_at_weapon
                 );
             });
+        }
         }
     }
 
