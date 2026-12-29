@@ -131,9 +131,14 @@ pub(super) fn punch_compensation(player: &CPlayer) -> (f32, f32) {
 /// 连射: 一直 true (引擎按武器上限截断)
 /// 半自动: 只在节拍点 true 一 tick (预瞄区节奏拉满且几乎无抖)
 pub(super) fn fire_gate(local_data: &mut BotData, now: f32, zone: bool) -> bool {
-    // v7.9 半自动扣成全自动: 一律按住 Attack, 引擎按武器自身射速上限截断
-    let _ = (local_data, now, zone);
-    true
+    if local_data.v73_fire_mode != FM_SEMI {
+        return true; // 全自动/蓄力不吃节拍门
+    }
+    // v7.9b 修正: 引擎半自动「按住只响 1 枪」→ 必须松键再按。
+    // 每 tick 交替 1/0 (60Hz 下 = 30 click/s 上限), 像人疯狂连按; 引擎按武器自身射速截断
+    let _ = (now, zone);
+    local_data.v79_click_on = !local_data.v79_click_on;
+    local_data.v79_click_on
 }
 
 /// 预瞄区判定: 准星已在目标 ±16° 内 且 在武器有效射程内

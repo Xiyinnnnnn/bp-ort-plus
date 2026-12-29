@@ -401,6 +401,7 @@ pub(super) struct BotData {
     v79_hop_next: f32,
     v79_wall_next: f32,
     v79_log_next: f32,
+    v79_click_on: bool, // v7.9b 半自动松键/按键交替 (按住只响 1 枪)
 }
 
 #[derive(Debug)]
