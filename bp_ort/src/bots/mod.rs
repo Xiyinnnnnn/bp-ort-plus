@@ -393,6 +393,8 @@ pub(super) struct BotData {
     // ---- v7.7 准度上调两档 / 胸头打点 / 受击爆发 ----
     v77_boost_until: f32,
     v77_log_next: f32,
+    // ---- v7.8 开火频率两档 / 视距 / 残血掩体 ----
+    v78_log_next: f32,
 }
 
 #[derive(Debug)]

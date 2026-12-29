@@ -139,10 +139,11 @@ pub(super) fn fire_gate(local_data: &mut BotData, now: f32, zone: bool) -> bool 
     }
     let rps = local_data.v73_fire_rps.max(0.5);
     let base = 1.0 / rps;
+    // v7.8 开火频率 +两档: 节拍一律贴满 (原 zone 1.00~1.04 / 平时 1.02~1.12)
     let jit = if zone {
-        1.0 + rand01(now, 7) * 0.04 // 预瞄区: 贴上限
+        1.0 + rand01(now, 7) * 0.02
     } else {
-        1.02 + rand01(now, 7) * 0.10 // 平时: 人手点不到理论满速
+        1.0 + rand01(now, 7) * 0.05
     };
     local_data.v73_next_click = now + base * jit;
     true
@@ -151,10 +152,10 @@ pub(super) fn fire_gate(local_data: &mut BotData, now: f32, zone: bool) -> bool 
 /// 预瞄区判定: 准星已在目标 ±16° 内 且 在武器有效射程内
 pub(super) fn in_preaim_zone(angle_off_deg: f32, dist: f32, wc: u8) -> bool {
     let range = match wc {
-        1 => 3000.0, // 狙击/DMR
+        1 => 4200.0, // 狙击/DMR  (v7.8 3000→4200)
         4 => 480.0,  // 散弹
-        5 => 1600.0, // 能量/榴弹
-        _ => 1400.0, // SMG/步枪/机枪
+        5 => 2400.0, // 能量/榴弹  (v7.8 1600→2400)
+        _ => 2200.0, // SMG/步枪/机枪 (v7.8 1400→2200)
     };
     angle_off_deg <= 16.0 && dist <= range
 }

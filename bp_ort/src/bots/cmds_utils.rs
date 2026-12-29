@@ -15,7 +15,7 @@ use crate::{
 use super::{BotData, cmds_helper::CUserCmdHelper};
 
 pub(super) const GROUND_OFFSET: Vector3 = Vector3::new(0., 0., 20.);
-pub(super) const BOT_VISON_RANGE: f32 = 3000.;
+pub(super) const BOT_VISON_RANGE: f32 = 4800.; // v7.8 3000→4800 (中远距离交战)
 pub(super) const BOT_PATH_NODE_RANGE: f32 = 45.;
 pub(super) const BOT_PATH_RECAL_RANGE: f32 = 600.;
 

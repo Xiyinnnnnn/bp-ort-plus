@@ -604,7 +604,7 @@ pub(crate) fn basic_combat(
             // v7.3: 武器射速/开火模式 (半自动点射节拍 / 连射满占空)
             let (fmode, frps) = super::v73_apply::fire_spec(&name);
             local_data.v73_fire_mode = fmode;
-            local_data.v73_fire_rps = frps;
+            local_data.v73_fire_rps = frps * super::v78_apply::rps_mult(); // v7.8 射速 +两档
         }
         local_data.weapon_check = helper.globals.curTime;
     }
@@ -1149,7 +1149,9 @@ fn pilot_cover_tick(
 ) -> bool {
     let now = helper.globals.curTime;
     let hp_ratio = (player.m_iHealth as f32 / player.m_iMaxHealth.max(1) as f32).clamp(0.0, 1.0);
-    let need_escape = hp_ratio < 0.45 || (enemy_is_titan && engage_dist < 850.);
+    // v7.8: 残血(<50%)才找掩体; 满血直接硬刚 (原: 遇泰坦 850u 内就缩)
+    let need_escape = (hp_ratio < 0.45 || (enemy_is_titan && engage_dist < 850.))
+        && hp_ratio < super::v78_apply::cover_hp_threshold();
     let mut rng = thread_rng();
 
     // ---- v4.5.6 窗口偷枪: 胸口有窗台 + 眼高通透 + 头顶有顶 ----
@@ -1639,6 +1641,18 @@ pub(super) fn human_aim(
         super::v77_apply::aim_mood_v77(now, local_data.edict as u32, v77_hit)
     };
     aim_point.z += mood.head_u;
+    if !is_titan && now >= local_data.v78_log_next {
+        local_data.v78_log_next = now + 2.0;
+        log::info!(
+            "TF2BOT v7.8 fire: rps_x={:.2} cone_x={:.2} vision={:.0} far_comp={:.2} cover_hp<{:.2} dist={:.0}",
+            super::v78_apply::rps_mult(),
+            super::v78_apply::fire_cone_mult(),
+            super::v78_apply::VISION_RANGE,
+            super::v78_apply::far_comp(distance3(origin, target)),
+            super::v78_apply::cover_hp_threshold(),
+            distance3(origin, target)
+        );
+    }
     if !is_titan && now >= local_data.v77_log_next {
         local_data.v77_log_next = now + 1.5;
         log::info!(
@@ -1759,6 +1773,7 @@ pub(super) fn human_aim(
         } else {
             super::v76_apply::noise_scale_by_dist(v76_dist) // v7.6 越近瞄得越稳
                 * super::v77_apply::noise_mult() // v7.7 准度 +两档
+                * if wc == 1 { 1.0 } else { super::v78_apply::far_comp(v76_dist) } // v7.8 中远距回收惩罚
                 * if v77_hit { super::v77_apply::hit_noise_mult() } else { 1.0 }
         }; // v7.5 距离精度
 
@@ -1931,6 +1946,8 @@ pub(super) fn human_aim(
             * super::v75_apply::accuracy_scale(wc, distance3(origin, target)).0
             * super::v76_apply::fire_cone_scale_by_dist(v76_dist) // v7.6 越近越敢泼水(抢先手)
             * super::v77_apply::cone_mult() // v7.7 准度 +两档
+            * super::v78_apply::fire_cone_mult() // v7.8 开火频率 +两档 (更敢扣扳机)
+            * if wc == 1 { 1.0 } else { super::v78_apply::far_comp(v76_dist) }
             * if v77_hit { super::v77_apply::hit_cone_mult() } else { 1.0 } // v7.7 受击更早扣扳机
             * if suppress { 2.2 } else { 1.0 }
     };
@@ -2607,7 +2624,7 @@ fn npc_combat(
             }
             let pos = unsafe { *e.get_origin(&mut vv) };
             let d = distance(origin, pos);
-            if d > 3000. {
+            if d > super::v78_apply::VISION_RANGE {
                 continue;
             }
             let ent_idx = unsafe { (*ent).m_entIndex } as usize;

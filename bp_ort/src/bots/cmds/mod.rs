@@ -57,6 +57,7 @@ pub(super) mod v73_apply;
 pub(super) mod v75_apply; // v7.5 距离精度 / 真值破片雷空爆 / 被狙复仇雷 // v7.3 射速上限/半自动点射/压枪/预瞄区满火力/远距受击/扎堆禁蹲
 pub(super) mod v76_apply; // v7.6 雷/烟/炸蛛强化闪避 + 距离反应/开火曲线 + 近身一拳秒杀
 pub(super) mod v77_apply; // v7.7 准度两档 + 胸/头打点 + 受击临时爆发
+pub(super) mod v78_apply; // v7.8 开火频率两档 + 视距 4800 + 残血才找掩体
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);

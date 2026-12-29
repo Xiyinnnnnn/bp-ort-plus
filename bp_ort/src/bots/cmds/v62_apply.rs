@@ -340,8 +340,8 @@ pub(super) fn iron_tick_and_apply_v62(
     };
     st.last_t = now;
 
-    // ---------------- 1. 长枪掩体纪律 ----------------
-    if long_gun && local_data.v57_tgt_valid {
+    // ---------------- 1. 长枪掩体纪律 (v7.8: 只在残血 <50% 才找掩体/回缩; 满血硬刚不接管) ----------------
+    if long_gun && local_data.v57_tgt_valid && hp_ratio < super::v78_apply::cover_hp_threshold() {
         if now >= st.cover_next {
             st.cover_next = now + COVER_RECALC_S;
             let enemy_is_titan = local_data.v57_tgt_is_titan;
