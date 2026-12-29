@@ -30,6 +30,8 @@ pub enum ThreatEntityKind {
     EnemyPilot,
     EnemyReaperOrTurret,
     EnemyGruntOrSpectre,
+    /// v7.14: 哨戒炮塔 (npc_turret_sentry / npc_turret_mega) — 静止高 DPS, 泰坦优先拆
+    EnemySentryTurret,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +67,7 @@ pub fn score_titan_threat(c: &ThreatCandidate, own_titan_class: &str) -> f32 {
         ThreatEntityKind::RodeoPilotOnAlly => 105.0,
         ThreatEntityKind::EnemyPilot => 78.0,
         ThreatEntityKind::EnemyReaperOrTurret => 48.0,
+        ThreatEntityKind::EnemySentryTurret => 62.0, // v7.14: 哨戒炮塔≥泰坦一半(55), 泰坦要优先拆
         ThreatEntityKind::EnemyGruntOrSpectre => 18.0, // 小兵永远垫底
     };
 
@@ -120,13 +123,38 @@ pub fn pick_highest_threat_target_ex_v58(
     focus_bonus: f32,
     v58: Option<(usize, f32)>,
 ) -> Option<ThreatCandidate> {
+    pick_highest_threat_target_ex_v714(
+        st,
+        now,
+        own_titan_class,
+        cands,
+        focus_idx,
+        focus_bonus,
+        v58,
+        |_| 1.0,
+    )
+}
+
+/// v7.14: 在 v58 倾斜上再叠「全局仇恨乘数」`aggro_mult(idx)` (KD 连杀王 1.25~1.9 / 刷分王 1.45)
+/// 乘在基础威胁分上 → 连杀王的 110 分变成 209 分, 全队自然集火
+pub fn pick_highest_threat_target_ex_v714(
+    st: &mut TitanAggroState,
+    now: f32,
+    own_titan_class: &str,
+    cands: &[ThreatCandidate],
+    focus_idx: Option<usize>,
+    focus_bonus: f32,
+    v58: Option<(usize, f32)>,
+    aggro_mult: impl Fn(usize) -> f32,
+) -> Option<ThreatCandidate> {
     if cands.is_empty() {
         st.locked_idx = None;
         return None;
     }
 
     let score_of = |c: &ThreatCandidate| -> f32 {
-        let mut base = score_titan_threat(c, own_titan_class);
+        // v7.14: 全局仇恨乘数 (1.0 = 常人, 1.25~1.9 = 连杀王/刷分王)
+        let mut base = score_titan_threat(c, own_titan_class) * aggro_mult(c.idx).clamp(1.0, 2.0);
         if Some(c.idx) == focus_idx && focus_bonus != 0.0 {
             base += focus_bonus;
         }

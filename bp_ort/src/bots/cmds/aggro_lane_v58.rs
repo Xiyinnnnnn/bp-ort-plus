@@ -74,13 +74,14 @@ pub fn pick_best_aggro_target(
         }
 
         // 1. 制裁“捞薯条/连杀王”
-        let is_bounty_hunt = !c.is_grunt && bounty == Some(c.id);
+        // v7.14: 放开小兵 (消耗战刷分王也吃 bounty 倾斜)
+        let is_bounty_hunt = bounty == Some(c.id);
         if is_bounty_hunt {
             score += 26.0;
         }
 
         // 2. 个人复仇加成
-        let is_revenge = !c.is_grunt && revenge == Some(c.id);
+        let is_revenge = revenge == Some(c.id);
         if is_revenge {
             score += 20.0;
         }

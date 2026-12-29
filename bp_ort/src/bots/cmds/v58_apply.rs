@@ -483,7 +483,13 @@ pub(super) fn titan_planner_bonus(
         tgt = d.target_id.0 as usize;
         // README 护栏「远处 (>1100u) 普通捞兵铁驭直接清零制裁/复仇加分」
         if let Some(c) = cands.iter().find(|c| c.idx == tgt) {
-            if c.is_pilot && !c.is_at_or_rodeo && c.dist > 1100.0 && !c.attacking_me {
+            // v7.14: 连杀王/刷分王 (全局仇恨 mult > 1.0) 豁免「>1100u 普通铁驭清零」
+            if c.is_pilot
+                && !c.is_at_or_rodeo
+                && c.dist > 1100.0
+                && !c.attacking_me
+                && super::v714_aggro::threat_mult(c.idx, now) <= 1.0
+            {
                 return None;
             }
         }

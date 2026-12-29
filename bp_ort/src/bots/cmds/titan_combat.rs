@@ -26,7 +26,7 @@ use super::titan_v501::{
 };
 use super::titan_v502::{step_trio_boost, TrioBoostIn};
 use super::titan_v51::{
-    get_legion_aim_tuning, pick_highest_threat_target_ex_v58, step_no_standoff_and_anti_static,
+    get_legion_aim_tuning, pick_highest_threat_target_ex_v714, step_no_standoff_and_anti_static,
     titan_class_str, ThreatCandidate, ThreatEntityKind,
 };
 use super::titan_v52::{
@@ -1228,14 +1228,16 @@ fn titan_fallback_target<'a>(
     }
 
     // NPC (PvE 清杂兵)
-    let classes: [(&std::ffi::CStr, ThreatEntityKind); 8] = [
+    let classes: [(&std::ffi::CStr, ThreatEntityKind); 9] = [
         (c"npc_titan", ThreatEntityKind::EnemyReaperOrTurret),
         (c"npc_super_spectre", ThreatEntityKind::EnemyReaperOrTurret),
         (c"npc_spectre", ThreatEntityKind::EnemyGruntOrSpectre),
         (c"npc_soldier", ThreatEntityKind::EnemyGruntOrSpectre),
         (c"npc_stalker", ThreatEntityKind::EnemyGruntOrSpectre),
         (c"npc_drone", ThreatEntityKind::EnemyGruntOrSpectre),
-        (c"npc_turret_sentry", ThreatEntityKind::EnemyReaperOrTurret),
+        // v7.14: 哨戒炮塔单独成类 (base 62 ≥ 泰坦一半 55) → 泰坦优先拆炮塔
+        (c"npc_turret_sentry", ThreatEntityKind::EnemySentryTurret),
+        (c"npc_turret_mega", ThreatEntityKind::EnemySentryTurret),
         (c"npc_prowler", ThreatEntityKind::EnemyGruntOrSpectre),
     ];
     let mut npc_n: usize = 0;
@@ -1323,7 +1325,9 @@ fn titan_fallback_target<'a>(
             ),
             is_grunt: matches!(
                 c.kind,
-                ThreatEntityKind::EnemyGruntOrSpectre | ThreatEntityKind::EnemyReaperOrTurret
+                ThreatEntityKind::EnemyGruntOrSpectre
+                    | ThreatEntityKind::EnemyReaperOrTurret
+                    | ThreatEntityKind::EnemySentryTurret
             ),
             dist: c.dist,
             has_los: c.has_los,
@@ -1336,7 +1340,8 @@ fn titan_fallback_target<'a>(
         .collect();
     let v58_bonus = super::v58_apply::titan_planner_bonus(team, my_idx, now, &v58_items);
 
-    let picked = pick_highest_threat_target_ex_v58(
+    // v7.14: 全局仇恨乘数 (KD 连杀王 / 消耗战刷分王) 乘在基础威胁分上 → 全队集火
+    let picked = pick_highest_threat_target_ex_v714(
         &mut local_data.titan_aggro,
         now,
         own_str,
@@ -1344,6 +1349,7 @@ fn titan_fallback_target<'a>(
         focus_idx,
         25.0,
         v58_bonus,
+        |i| super::v714_aggro::threat_mult(i, now),
     )?;
     let i = cands.iter().position(|c| c.idx == picked.idx)?;
     let (pp, pos, los) = ents[i];

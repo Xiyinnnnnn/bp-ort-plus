@@ -78,6 +78,13 @@ pub(crate) fn basic_combat(
         local_data.battery_run_until = 0.0; // 拿不到/找不到泰坦 → 放弃, 回常规逻辑
     }
 
+    // v7.14: 反哨戒炮塔 —— 混战里也拆 (之前只有 PvE 模式才理炮塔)
+    if let Some(turret_cmd) =
+        super::v714_turret::pilot_turret_engage(player, helper, local_data, origin)
+    {
+        return turret_cmd;
+    }
+
     let own_titan_class = TC::Ion;
 
     // v3.5 PvE: 边境防御这类没玩家敌人的波次, 打 AI 实体 (npc_titan/grunt/...)
@@ -2122,7 +2129,7 @@ const DIVE_MIN_DIST: f32 = 240.;
 const DIVE_MAX_DIST: f32 = 1100.;
 
 /// 交火走位: 全速 + 抖步变向 + 滑铲跳 + 飞天大草(起跳+二段跳扑脸) + 空中侧移
-fn human_combat_move(
+pub(super) fn human_combat_move(
     cmd: &mut CUserCmd,
     local_data: &mut BotData,
     helper: &CUserCmdHelper,
@@ -2660,6 +2667,9 @@ fn aggro_pick_target<'a>(
             }
         }
 
+        // v7.14: 连杀王/刷分王 → 打分乘数 (1.0~1.9), 让全队自然集火他
+        score *= super::v714_aggro::threat_mult(tidx, now);
+
         v58_items.push(super::v58_apply::V58Cand {
             idx: tidx,
             is_titan: false,
@@ -2870,6 +2880,7 @@ pub(super) struct ScriptHints {
     pub(super) smokes: Vec<(f32, f32, f32, i32)>, // v5.7.2: 加 team (0 = 读不到, DLL 侧兜底)
     pub(super) hazards: Vec<HazardHint>, // v5.5: hz token (投掷物)
     pub(super) killfeed: Vec<KillFeedHint>, // v5.8: kf token (公开战报)
+    pub(super) px: Vec<super::v714_aggro::PxHint>, // v7.14: px token (本局 K/D 与得分 → 连杀王/刷分王仇恨)
 
     pub(super) anchors: Vec<(f32, f32, f32)>, // v3.9.1: 预烘焙勾爪锚点 (map_routes_*.json -> gnut 回填)
     pub(super) mapname: String,                // v47: gnut token "mp:<map>" (用来加载 tf2bot_mobility/<map>.txt)
@@ -2898,6 +2909,24 @@ pub(super) fn script_aggro_hints(now: f32) -> ScriptHints {
                     let parts: Vec<&str> = tok.split(':').collect();
                     if parts.len() == 2 && parts[0] == "mp" {
                         sh.mapname = parts[1].to_string();
+                        continue;
+                    }
+                    if parts.len() >= 6 && parts[0] == "px" {
+                        if let (Ok(i), Ok(k), Ok(d), Ok(sc), Ok(tm)) = (
+                            parts[1].parse::<usize>(),
+                            parts[2].parse::<i32>(),
+                            parts[3].parse::<i32>(),
+                            parts[4].parse::<i32>(),
+                            parts[5].parse::<i32>(),
+                        ) {
+                            sh.px.push(super::v714_aggro::PxHint {
+                                idx: i,
+                                kills: k,
+                                deaths: d,
+                                score: sc,
+                                team: tm,
+                            });
+                        }
                         continue;
                     }
                     if parts.len() >= 10 && parts[0] == "kf" {

@@ -1560,6 +1560,20 @@ void function TF2BOT_OfflineRefreshAggroHints()
 	foreach ( string kfr in tf2botKillFeed )
 		s += "kf:" + kfr + ";"
 
+	// ---- v7.14: 本局 K/D 与得分 → DLL 全局仇恨 (连杀王集火 / 消耗战刷分王) ----
+	// 格式 "px:idx:kills:deaths:score:team;"  本局累计不衰减 → 仇恨持续全局
+	// score = 引擎记分板真值 GetPlayerGameStat( PGS_ASSAULT_SCORE )
+	//   消耗战: 小兵击杀 10/15/20 分也计入 (vpk sh_consts.gnut ATTRITION_SCORE_GRUNT=10 等)
+	foreach ( entity pxp in GetPlayerArray() )
+	{
+		int pxi = pxp.GetPlayerIndex()
+		if ( pxi < 0 || pxi >= tf2botKdKills.len() )
+			continue
+		int pxs = 0
+		try { pxs = pxp.GetPlayerGameStat( PGS_ASSAULT_SCORE ) } catch ( pxe ) {}
+		s += "px:" + pxi + ":" + tf2botKdKills[ pxi ] + ":" + tf2botKdDeaths[ pxi ] + ":" + pxs + ":" + pxp.GetTeam() + ";"
+	}
+
 	tf2botAggroHints = s
 }
 

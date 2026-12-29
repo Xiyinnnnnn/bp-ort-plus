@@ -63,6 +63,8 @@ pub(super) mod v710_apply; // v7.10 上压力+真人感: 见人就射/贴脸黏�
 pub(super) mod v711_apply; // v7.11 散弹枪线修正(打点28u/压枪不截断/垂判降) + 预瞄增强(预判×1.35/预热转头/丢视野记忆)
 pub(super) mod v712_apply; // v7.12 真值命中盒打点 (trace 实测顶/底/头部 group, 不再猜 36u/56u)
 pub(super) mod v713_apply; // v7.13 压枪用武器脚本真值 (viewkick + springs 稳态后坐)
+pub(super) mod v714_aggro; // v7.14 全局仇恨: KD 连杀王 / 消耗战刷分王 (本局累计不衰减)
+pub(super) mod v714_turret; // v7.14 反哨戒炮塔 (混战优先拆炮塔)
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);
@@ -70,6 +72,7 @@ pub fn reset_on_new_game() {
     v59_apply::reset(); // v5.9: 清空听声记忆/受击反应状态
     v60_apply::reset(); // v6.0: 清空身体方向 capture 缓存
     v62_apply::reset(); // v6.2: 清空掩体缓存
+    v714_aggro::reset(); // v7.14: 清空全局仇恨表 (换局换图)
 }
 
 pub(super) fn get_cmd(
