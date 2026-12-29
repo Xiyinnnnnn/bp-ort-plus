@@ -66,6 +66,39 @@ fn rand01(now: f32, salt: u32) -> f32 {
     x - x.floor()
 }
 
+
+// ---------------------------------------------------------------- v7.4 拟人化 (马枪 / 爆头运 / 限速)
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AimMood {
+    pub amp_scale: f32,
+    pub cone_scale: f32,
+    pub head_u: f32,
+}
+
+impl Default for AimMood {
+    fn default() -> Self {
+        Self { amp_scale: 1.0, cone_scale: 1.0, head_u: 0.0 }
+    }
+}
+
+/// 瞄准情绪窗: 0.9s 一块, 块内前 0.45s 生效 (确定性, 不打乱轨迹)
+/// 26% 块 = 马枪窗 (噪声 ×2.1 / 锥角 ×1.45)   8% 块 = 运气好窗 (噪声 ×0.42 / 抬 56u 打头)
+pub(super) fn aim_mood(now: f32, seed: u32) -> AimMood {
+    let block = (now / 0.9).floor();
+    if now / 0.9 - block > 0.5 {
+        return AimMood::default();
+    }
+    let r = rand01(block, seed);
+    if r < 0.26 {
+        AimMood { amp_scale: 2.10, cone_scale: 1.45, head_u: 0.0 }
+    } else if r < 0.34 {
+        AimMood { amp_scale: 0.42, cone_scale: 0.72, head_u: 56.0 }
+    } else {
+        AimMood::default()
+    }
+}
+
 // ---------------------------------------------------------------- 预设覆盖 (反应提速)
 
 /// v7.3 铁驭瞄准预设: 在 v6.2 Veteran 上再提一档 (仍非开挂: 索敌 0.115~0.18s)
@@ -73,8 +106,8 @@ pub(super) fn pilot_preset() -> crate::sweaty_human_preset_v6_1::BotTuningPreset
     let mut p = super::v62_apply::pilot_preset();
     p.pilot_acquire_delay_min_s = 0.115;
     p.pilot_acquire_delay_max_s = 0.18;
-    p.pilot_track_deg_per_sec = 290.0;
-    p.pilot_flick_deg_per_sec = 420.0;
+    p.pilot_track_deg_per_sec = 252.0; // v7.4 限速: 290→252 (锁头太明显)
+    p.pilot_flick_deg_per_sec = 345.0; // v7.4 限速: 420→345
     p.pilot_fire_cone_scale = 0.90;
     p
 }

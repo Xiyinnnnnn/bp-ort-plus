@@ -342,6 +342,59 @@ pub(super) fn get_cmd(
                     }
                 }
             }
+            // v7.4 出口视角限速兜底 (治击杀回放里的超高速跳变):
+            //   任何层瞬时写死的角度 (受击急转 / 听声瞥枪 / 反泰坦 look_at / 嘲讽 / 隔烟盲打)
+            //   在出口统一按 300°/s 限速, 并同步 aim_cur (否则下一帧 human_aim 又从更远角度起算)
+            {
+                let now_v = helper.globals.curTime;
+                let is_t = unsafe { (helper.sv_funcs.is_titan)(nudge_type::<&CBaseEntity>(player)) };
+                let first = local_data.v74_prev_t <= 0.0;
+                let dt_v = if first {
+                    1.0 / 60.0
+                } else {
+                    (now_v - local_data.v74_prev_t).clamp(0.004, 0.05)
+                };
+                local_data.v74_prev_t = now_v;
+                if !first {
+                    let max_step = if is_t { 330.0 } else { 300.0 } * dt_v;
+                    let pv = local_data.v74_prev_view;
+                    let mut dy = cmd.world_view_angles.y - pv.y;
+                    while dy > 180.0 {
+                        dy -= 360.0;
+                    }
+                    while dy < -180.0 {
+                        dy += 360.0;
+                    }
+                    let dx = cmd.world_view_angles.x - pv.x;
+                    let cy = dy.clamp(-max_step, max_step);
+                    let cx = dx.clamp(-max_step, max_step);
+                    if (cy - dy).abs() > 0.001 || (cx - dx).abs() > 0.001 {
+                        let mut ny = pv.y + cy;
+                        while ny > 180.0 {
+                            ny -= 360.0;
+                        }
+                        while ny < -180.0 {
+                            ny += 360.0;
+                        }
+                        cmd.world_view_angles.y = ny;
+                        cmd.world_view_angles.x = (pv.x + cx).clamp(-89.0, 89.0);
+                        local_data.aim_cur.x = cmd.world_view_angles.x;
+                        local_data.aim_cur.y = cmd.world_view_angles.y;
+                        local_data.v74_clamp_n = local_data.v74_clamp_n.saturating_add(1);
+                        if now_v >= local_data.v74_clamp_log_next {
+                            local_data.v74_clamp_log_next = now_v + 2.0;
+                            log::info!(
+                                "TF2BOT v7.4 view_clamp: n={} dt={:.3} raw=({:.1},{:.1})",
+                                local_data.v74_clamp_n,
+                                dt_v,
+                                dx,
+                                dy
+                            );
+                        }
+                    }
+                }
+                local_data.v74_prev_view = cmd.world_view_angles;
+            }
             cmd
         }
         13..=15 => 'end: {

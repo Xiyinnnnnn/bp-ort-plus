@@ -373,6 +373,11 @@ pub(super) struct BotData {
     v73_evade_until: f32,
     v73_clump_n: u32,
     v73_clump_log_next: f32,
+    v73_suppress_until: f32, // v7.4 受击后 0.9s 立即开火(威慑)窗
+    v74_prev_view: Vector3,  // v7.4 出口视角限速: 上一 tick 实际下发角
+    v74_prev_t: f32,
+    v74_clamp_n: u32,
+    v74_clamp_log_next: f32,
 }
 
 #[derive(Debug)]

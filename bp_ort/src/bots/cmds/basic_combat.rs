@@ -1567,11 +1567,32 @@ pub(super) fn human_aim(
 
     // v6.3 弹道提前量 (参考包 preaim_precision_and_sniper_v6.3):
     //   只有确实有飞行时间的枪 (v63_proj_speed > 0) 才把瞄准点前移, 其余照旧打目标点
-    let aim_point = if is_titan {
+    let mut aim_point = if is_titan {
         target
     } else {
         super::v63_apply::lead_aim_point(local_data, local_data.weapon_class, origin, target)
     };
+    // v7.4 预判跟枪 (即时命中枪): 按目标速度前推 0.06~0.13s (有预瞄才敢多推)
+    if !is_titan && local_data.v63_proj_speed <= 0.0 {
+        let lt = if local_data.v73_zone {
+            0.13
+        } else if local_data.v62_preaimed {
+            0.10
+        } else {
+            0.06
+        };
+        let tv = local_data.v63_tgt_vel;
+        aim_point.x += tv.x * lt;
+        aim_point.y += tv.y * lt;
+        aim_point.z += tv.z * lt * 0.6;
+    }
+    // v7.4 情绪窗: 马枪 / 运气好那一下抬到头部 56u
+    let mood = if is_titan {
+        super::v73_apply::AimMood::default()
+    } else {
+        super::v73_apply::aim_mood(now, local_data.edict as u32)
+    };
+    aim_point.z += mood.head_u;
     let exact = look_at(origin, aim_point);
 
     if local_data.aim_target_idx != target_idx {
@@ -1634,7 +1655,7 @@ pub(super) fn human_aim(
         let pe_y = wrap_yaw_delta(desired.y - local_data.aim_cur.y);
         let pe_p = desired.x - local_data.aim_cur.x;
         let pe_len = (pe_y * pe_y + pe_p * pe_p).sqrt();
-        let flicking = pe_len > 7.5;
+        let flicking = pe_len > 11.0;
         if flicking && !local_data.v62_flick_prev {
             local_data.v62_over_t = now;
             local_data.v62_over_dir_y = if pe_y >= 0.0 { 1.0 } else { -1.0 };
@@ -1666,19 +1687,21 @@ pub(super) fn human_aim(
     let spraying = now - local_data.v73_spray_t < 0.2;
     let amp = amp
         * if spraying { 0.70 } else { 1.0 }
-        * if local_data.v73_zone { 0.75 } else { 1.0 };
+        * if local_data.v73_zone { 0.75 } else { 1.0 }
+        * mood.amp_scale; // v7.4 马枪窗 ×2.1 / 运气好窗 ×0.42
 
     let raw_desired = desired; // v3.8 开火锥角用无噪声真实目标角
     let t = now + local_data.aim_phase;
-    let ny = (t * 1.9).sin() * 0.6 + (t * 4.1).sin() * 0.4;
-    let nx = (t * 1.3).sin() * 0.5 + (t * 3.3).sin() * 0.5;
+    // v7.4 防跳阵: 谐波降频 (1.9/4.1 → 0.9/2.1), 镜头不再"一跳一跳"
+    let ny = (t * 0.9).sin() * 0.7 + (t * 2.1).sin() * 0.3;
+    let nx = (t * 0.7).sin() * 0.6 + (t * 1.7).sin() * 0.4;
     desired.y += ny * amp;
     desired.x += nx * amp * 0.7;
 
     let err_y = wrap_yaw_delta(desired.y - local_data.aim_cur.y);
     let err_x = desired.x - local_data.aim_cur.x;
     let err_len = (err_x * err_x + err_y * err_y).sqrt();
-    let flick = err_len > 7.5;
+    let flick = err_len > 11.0; // v7.4 防跳阵: 7.5→11° 小误差不甩
     let k_track: f32 = match wc {
         1 => 110.,
         2 => 95.,
@@ -1697,6 +1720,11 @@ pub(super) fn human_aim(
     };
     if react_boost {
         k *= if is_titan { 1.5 } else { 1.9 }; // v4.6 受击急转甩枪
+    }
+    if !is_titan {
+        // v7.4 限速: 切目标后 0.40s 增益 0.60→1.0 爬升 (不瞬锁, 击杀回放无跳变)
+        let settle = ((now - local_data.aim_target_since) / 0.40).clamp(0.0, 1.0);
+        k *= 0.60 + 0.40 * settle;
     }
     if !is_titan {
         // v6.1: 跟枪/甩枪增益按预设缩放 (Veteran = 1.0)
@@ -1778,6 +1806,8 @@ pub(super) fn human_aim(
     // v7.3 预瞄区: 目标一进预瞄角 ±16° 且在武器射程内 → 满火力 + 锥角再收 0.80
     let zone = !is_titan
         && super::v73_apply::in_preaim_zone(remain_true, distance3(origin, target), wc);
+    // v7.4 被打了 0.9s 内: 立刻开火威慑 (无预瞄 → 锥角放宽 2.2 倍, 精度低没关系)
+    let suppress = !is_titan && now < local_data.v73_suppress_until && wc != 1;
     local_data.v73_aim_off = remain_true;
     local_data.v73_dist = distance3(origin, target);
     local_data.v73_zone = zone;
@@ -1810,7 +1840,12 @@ pub(super) fn human_aim(
             _ => 4.5,
         };
         // v6.3: 再乘预瞄收口缩放 (预瞄到位 0.50~0.64 / 大角度被偷 1.0 保持拟人散射)
-        base_cone * p.pilot_fire_cone_scale * v63_preaim.0 * if zone { 0.80 } else { 1.0 }
+        base_cone
+            * p.pilot_fire_cone_scale
+            * v63_preaim.0
+            * if zone { 0.80 } else { 1.0 }
+            * mood.cone_scale
+            * if suppress { 2.2 } else { 1.0 }
     };
 
     // v4.7.1 视觉死角门控: 目标不在正面 ±55°(水平)/±42°(垂直) 内不开火 (受击反打除外)
@@ -1827,11 +1862,10 @@ pub(super) fn human_aim(
     };
     let in_fov = off_yaw <= aim_hfov && off_pitch <= aim_vfov;
 
-    (
-        local_data.aim_cur,
-        // v6.3: 狙击/DMR 用严格门控角 (min(锥角, 1.8/2.6°)), 其余枪仍走锥角
-        remain_true <= cone.min(v63_preaim.1) && (in_fov || react_boost || blind_ok),
-    )
+    // v7.4: 被打了立刻扣扳机 (威慑) —— 压制窗内只要在正面 ±40° 就允许开火
+    let can = (remain_true <= cone.min(v63_preaim.1) && (in_fov || react_boost || blind_ok))
+        || (suppress && in_fov && remain_true <= 40.0);
+    (local_data.aim_cur, can)
 }
 
 const DIVE_MIN_DIST: f32 = 240.;
@@ -3487,7 +3521,11 @@ pub(super) fn update_damage_react(
             };
             local_data.react_idx = a;
             local_data.react_start = now;
-            local_data.react_delay = pr.pilot_hit_react_delay_min_s + jitter;
+            // v7.4: 受击反应 0.09~0.14 → 0.04~0.09s, 并开 0.9s 压制窗 (立刻开火威慑)
+            let _ = jitter;
+            local_data.react_delay = pr.pilot_hit_react_delay_min_s.min(0.04)
+                + thread_rng().gen_range(0. .. 0.05);
+            local_data.v73_suppress_until = now + 0.9;
             local_data.react_until = now + 2.8;
         }
     }
