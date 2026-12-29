@@ -358,6 +358,21 @@ pub(super) struct BotData {
     v63_route_chg_t: f32,
     /// 捏雷: 上次 v6.3 抛物线解日志时刻
     v63_frag_log_t: f32,
+    // ---- v7.3 射速/压枪/预瞄区/远距受击/扎堆 ----
+    v73_fire_mode: u8,
+    v73_fire_rps: f32,
+    v73_next_click: f32,
+    v73_aim_off: f32,
+    v73_dist: f32,
+    v73_zone: bool,
+    v73_spray_t: f32,
+    v73_log_next: f32,
+    v73_hit_att: u32,
+    v73_hit_t: f32,
+    v73_react_at: f32,
+    v73_evade_until: f32,
+    v73_clump_n: u32,
+    v73_clump_log_next: f32,
 }
 
 #[derive(Debug)]

@@ -571,6 +571,10 @@ pub(crate) fn basic_combat(
             local_data.weapon_class = classify_weapon(&name);
             // v6.3: 弹道武器初速 (u/s); 0 = 即时命中
             local_data.v63_proj_speed = super::v63_apply::projectile_speed_of(&name);
+            // v7.3: 武器射速/开火模式 (半自动点射节拍 / 连射满占空)
+            let (fmode, frps) = super::v73_apply::fire_spec(&name);
+            local_data.v73_fire_mode = fmode;
+            local_data.v73_fire_rps = frps;
         }
         local_data.weapon_check = helper.globals.curTime;
     }
@@ -602,19 +606,17 @@ pub(crate) fn basic_combat(
             })
             .unwrap_or_default();
 
-        cmd.buttons |= if should_shoot && is_timedout(local_data.last_shot, helper, 0.8) {
-            Action::Zoom as u32
-                | if (!charge_weapon && helper.globals.frameCount / 2 % 4 != 0) || should_charge {
-                    Action::Attack as u32
-                } else {
-                    Default::default()
-                }
-        } else if should_shoot {
-            0
+        // v7.3 射速按武器上限: 删掉 `frameCount/2%4` 的 3/4 占空比 (连射武器因此不连射)
+        //   也删掉 `is_timedout(last_shot, 0.8)` 的锁火 (目标视线一断就 0.8s 不开枪)
+        //   真正的节拍由下面 human_aim 之后的 v73_apply::fire_gate 决定 (半自动点射)
+        cmd.buttons |= if should_shoot && (!charge_weapon || should_charge) {
+            Action::Zoom as u32 | Action::Attack as u32
         } else {
-            local_data.last_shot = helper.globals.curTime;
             0
         };
+        if !should_shoot {
+            local_data.last_shot = helper.globals.curTime;
+        }
 
         let target =
             if let Some(titan) = unsafe { (helper.sv_funcs.get_pet_titan)(player).as_ref() } {
@@ -852,13 +854,34 @@ pub(crate) fn basic_combat(
                 t_air,
             );
 
-            cmd.world_view_angles.x = aim_angles.x;
-            cmd.world_view_angles.y = aim_angles.y;
+            // v7.3 压枪: 减掉武器后坐力 (punch) → 泼水时子弹仍落在准星上
+            let (pcx, pcy) = super::v73_apply::punch_compensation(player);
+            cmd.world_view_angles.x = (aim_angles.x - pcx).clamp(-89., 89.);
+            cmd.world_view_angles.y = aim_angles.y - pcy;
             cmd.world_view_angles.z = 0.;
 
-            // 开火纪律: 准星压进锥角之前不扣扳机
-            if !can_fire {
+            // 开火纪律: 准星压进锥角之前不扣扳机 + v7.3 节拍门 (半自动点射 / 连射满占空)
+            let allow = can_fire
+                && (local_data.v73_fire_mode == super::v73_apply::FM_CHARGE
+                    || super::v73_apply::fire_gate(local_data, helper.globals.curTime, local_data.v73_zone));
+            if !allow {
                 cmd.buttons &= !(Action::Attack as u32);
+            } else if local_data.v73_fire_mode != super::v73_apply::FM_CHARGE {
+                cmd.buttons |= Action::Attack as u32;
+                local_data.v73_spray_t = helper.globals.curTime;
+                if helper.globals.curTime >= local_data.v73_log_next {
+                    local_data.v73_log_next = helper.globals.curTime + 1.0;
+                    log::info!(
+                        "TF2BOT v7.3 fire: mode={} rps={:.1} zone={} off={:.1} dist={:.0} punch=({:.2},{:.2})",
+                        local_data.v73_fire_mode,
+                        local_data.v73_fire_rps,
+                        local_data.v73_zone as u8,
+                        local_data.v73_aim_off,
+                        local_data.v73_dist,
+                        pcx,
+                        pcy
+                    );
+                }
             }
             // v7.11 隔烟盲打: 烟雾挡住时朝"最后看到的位置"压枪, 50% 占空比 (像真人扫射压制)
             if smoke_blind {
@@ -1527,7 +1550,7 @@ pub(super) fn human_aim(
     let now = helper.globals.curTime;
     // v6.1 三档拟人预设 (参考包 sweaty_human_preset_v6.1; 默认 SweatyAce)
     // v6.2: SweatyAce 的铁驭瞄准数值被 HumanVeteranAimProfile 顶掉 (去挂感 / 靠预瞄与身法打强度)
-    let p = super::v62_apply::pilot_preset();
+    let p = super::v73_apply::pilot_preset(); // v7.3: 反应再提一档 (索敌 0.115~0.18s)
     let prof = super::v62_apply::aim_profile();
     let track_scale = p.pilot_track_deg_per_sec / 310.0; // Veteran = 1.0 (旧基线)
     let flick_scale = p.pilot_flick_deg_per_sec / 445.0;
@@ -1639,6 +1662,11 @@ pub(super) fn human_aim(
         _ => 0.85,
     };
     let amp = (if is_titan { 0.35 } else { noise_base }) * (1.0 + (spd / 450.).min(1.5) + over / 400.);
+    // v7.3 连射中收紧瞄准噪声 (边泼水边往人身上压); 预瞄区更紧
+    let spraying = now - local_data.v73_spray_t < 0.2;
+    let amp = amp
+        * if spraying { 0.70 } else { 1.0 }
+        * if local_data.v73_zone { 0.75 } else { 1.0 };
 
     let raw_desired = desired; // v3.8 开火锥角用无噪声真实目标角
     let t = now + local_data.aim_phase;
@@ -1673,6 +1701,9 @@ pub(super) fn human_aim(
     if !is_titan {
         // v6.1: 跟枪/甩枪增益按预设缩放 (Veteran = 1.0)
         k *= if flick { flick_scale } else { track_scale };
+        if spraying {
+            k *= 1.12; // v7.3 连射中跟枪更黏
+        }
     }
     if fast_air {
         // v4.7.1: 高速空中目标跟踪增益打折 (旧 0.69) → v6.1 按空中散布惩罚缩放 (1.0 - 0.31*scale)
@@ -1744,6 +1775,12 @@ pub(super) fn human_aim(
     } else {
         super::v63_apply::preaim_precision(local_data, wc, remain_true)
     };
+    // v7.3 预瞄区: 目标一进预瞄角 ±16° 且在武器射程内 → 满火力 + 锥角再收 0.80
+    let zone = !is_titan
+        && super::v73_apply::in_preaim_zone(remain_true, distance3(origin, target), wc);
+    local_data.v73_aim_off = remain_true;
+    local_data.v73_dist = distance3(origin, target);
+    local_data.v73_zone = zone;
     let cone: f32 = if is_titan {
         // v4.22 (参考包 v4.9.1): 压制态把开火锥角放宽 (legion 8.5 / 其他 6.5, 压制 +1.2 ≥7.5)
         // v5.3 (参考包 legion_aim v5.1): 军团改吃动态锥角 3.6~4.6 (titan_aim_cone, 0=用默认 8.5)
@@ -1773,7 +1810,7 @@ pub(super) fn human_aim(
             _ => 4.5,
         };
         // v6.3: 再乘预瞄收口缩放 (预瞄到位 0.50~0.64 / 大角度被偷 1.0 保持拟人散射)
-        base_cone * p.pilot_fire_cone_scale * v63_preaim.0
+        base_cone * p.pilot_fire_cone_scale * v63_preaim.0 * if zone { 0.80 } else { 1.0 }
     };
 
     // v4.7.1 视觉死角门控: 目标不在正面 ±55°(水平)/±42°(垂直) 内不开火 (受击反打除外)
