@@ -146,7 +146,8 @@ pub(crate) fn basic_combat(
                     let mut av = Vector3::ZERO;
                     let ap = unsafe { *pa.get_origin(&mut av) };
                     let (frac, _) = view_rate(helper, origin, ap, player, false);
-                    if frac > 0.99 {
+                    // v7.10: 被打就回身打死他 (≤1500u 不要求视角已对准, 转向仍受正常限速约束)
+                    if frac > 0.99 || super::v710_apply::force_switch(distance3(origin, ap)) {
                         target = Some(((ap, pa), true));
                     }
                 }
@@ -605,6 +606,17 @@ pub(crate) fn basic_combat(
             let (fmode, frps) = super::v73_apply::fire_spec(&name);
             local_data.v73_fire_mode = fmode;
             local_data.v73_fire_rps = frps * super::v78_apply::rps_mult(); // v7.8 射速 +两档
+            // v7.13 压枪钳位: 按武器脚本 viewkick+弹簧 算稳态后坐 (真值)
+            let (pcx, pcy) = super::v713_apply::punch_clamp(&name, local_data.v73_fire_rps);
+            local_data.v713_pc_x = pcx;
+            local_data.v713_pc_y = pcy;
+            // v7.13 判活串 (0.5s 限频): 武器 + 真值钳位 + 拟人压枪参数
+            log::info!(
+                "TF2BOT v7.13 recoil: w={} clamp=({:.2},{:.2}) gain={:.2} lag={:.2} dead={:.2} jit={:.2}",
+                name, pcx, pcy,
+                super::v713_apply::COMP_GAIN, super::v713_apply::COMP_LAG_S,
+                super::v713_apply::COMP_DEADZONE, super::v713_apply::COMP_JITTER
+            );
         }
         local_data.weapon_check = helper.globals.curTime;
     }
@@ -870,6 +882,10 @@ pub(crate) fn basic_combat(
             let mut sv = Vector3::ZERO;
             let t_spd = get_velocity_length(helper, target_player, &mut sv);
             local_data.v63_tgt_vel = sv; // v6.3: 弹道提前量 / 抛物线雷提前量用
+            // v7.11 预瞄增强: 记住最后见过的敌人 (胸口 36u 高 + 速度), 丢视野后提前摆准星
+            local_data.v711_last_seen_pos = Vector3::new(target.x, target.y, target.z + 36.0);
+            local_data.v711_last_seen_vel = sv;
+            local_data.v711_last_seen_t = helper.globals.curTime;
             let t_air = unsafe {
                 (helper.sv_funcs.is_on_ground)(nudge_type::<&CBaseEntity>(target_player)) == 0
             };
@@ -885,7 +901,21 @@ pub(crate) fn basic_combat(
             );
 
             // v7.3 压枪: 减掉武器后坐力 (punch) → 泼水时子弹仍落在准星上
-            let (pcx, pcy) = super::v73_apply::punch_compensation(player);
+            // v7.3 压枪: 减掉武器后坐力 (punch); v7.13 钳位走武器脚本真值 + 拟人化
+            let (raw_pcx, raw_pcy) = super::v73_apply::punch_compensation(
+                player,
+                local_data.v713_pc_x,
+                local_data.v713_pc_y,
+            );
+            // v7.13 拟人压枪: 只压 72% + 80ms 反应滞后 + 0.25° 死区 + ±12% 力度抖动
+            //   (不完美抵消 = 不像挂; 只有 wingman/霰弹/狙击 这种大后坐才会看到明显"拉枪")
+            let now_rc = helper.globals.curTime;
+            let dt_rc = (now_rc - local_data.v713_punch_t).clamp(0.001, 0.05);
+            local_data.v713_punch_t = now_rc;
+            let jx = super::v713_apply::jitter01(now_rc, 1.7) * super::v713_apply::COMP_JITTER;
+            let jy = super::v713_apply::jitter01(now_rc, 5.3) * super::v713_apply::COMP_JITTER;
+            let pcx = super::v713_apply::comp_step(&mut local_data.v713_punch_lx, raw_pcx, dt_rc, jx);
+            let pcy = super::v713_apply::comp_step(&mut local_data.v713_punch_ly, raw_pcy, dt_rc, jy);
             // v7.6 压枪按距离: 越近补得越全 (1.0), 远处 0.82 (拟人)
             let pg76 = super::v76_apply::punch_gain_by_dist(distance3(origin, target));
             let pcx = pcx * pg76;
@@ -1615,9 +1645,12 @@ pub(super) fn human_aim(
     } else {
         super::v63_apply::lead_aim_point(local_data, local_data.weapon_class, origin, target)
     };
+    // v7.11 散弹 (EVA-8 / mastiff): 打点/预判/压枪都走散弹口径
+    let scatter = !is_titan && super::v711_apply::is_scatter(local_data.weapon_class);
     // v7.4 预判跟枪 (即时命中枪): 按目标速度前推 0.06~0.13s (有预瞄才敢多推)
     // v7.6: 越近越敢预判 (前推时间 ×1.35 @250u → ×1.0 @1200u+)
     let v75_dist_lead = distance3(origin, target);
+    let v76_dist = distance3(origin, target); // v7.10: 提前定义供各系数共用
     if !is_titan && local_data.v63_proj_speed <= 0.0 {
         let lt = (if local_data.v73_zone {
             0.13
@@ -1625,22 +1658,82 @@ pub(super) fn human_aim(
             0.10
         } else {
             0.06
-        }) * super::v76_apply::lead_scale_by_dist(v75_dist_lead); // v7.6 越近越能预判对手位移
+        }) * super::v76_apply::lead_scale_by_dist(v75_dist_lead) // v7.6 越近越能预判对手位移
+            * super::v711_apply::lead_time_mult(scatter); // v7.11 预判更敢给 (准星走在人前面)
         let tv = local_data.v63_tgt_vel;
         aim_point.x += tv.x * lt;
         aim_point.y += tv.y * lt;
-        aim_point.z += tv.z * lt * 0.6;
+        // v7.11 散弹垂直预判 ×0.25 (抬 z 只会飞过顶), 其它枪照旧 0.6
+        aim_point.z += tv.z * lt * super::v711_apply::lead_z_scale(scatter);
     }
     // v7.7 受击爆发 (被打后 1.4s): 反应 ×0.55 / 噪声 ×0.50 / 锥角 ×1.35 / 跟枪 ×1.15 / 锁头
     let v77_hit = !is_titan && super::v77_apply::hit_boost_active(local_data, now);
     // v7.4 情绪窗: 马枪 / 运气好那一下抬到头部 56u
-    let mood = if is_titan {
+    let mut mood = if is_titan {
         super::v73_apply::AimMood::default()
     } else {
         // v7.7: 默认胸口 36u / 头 56u 打点窗 (受击爆发整段锁头)
         super::v77_apply::aim_mood_v77(now, local_data.edict as u32, v77_hit)
     };
-    aim_point.z += mood.head_u;
+    if !is_titan {
+        // v7.10 真人感: 近距不许摆烂 (马枪窗 amp 封顶 1.15), 远距照旧
+        mood.amp_scale = mood
+            .amp_scale
+            .min(super::v710_apply::mood_amp_cap(v76_dist));
+    }
+    // v7.12 真值打点: 每 0.5s (或换目标) 用 trace 实测目标命中盒 → 盒顶/盒底/头部 hit_group 区间
+    //   (v7.11 及以前用的 36u/56u 是我瞎猜的, 没有任何游戏数据支撑 → 全部替换)
+    if !is_titan {
+        let need = local_data.v712_box_idx != target_idx as u32
+            || now - local_data.v712_box_t >= super::v712_apply::MEASURE_EVERY_S;
+        if need {
+            let ent = unsafe { (helper.sv_funcs.get_player_by_index)(target_idx as i32 + 1) };
+            let m = super::v712_apply::measure(helper, target, ent.cast::<rrplug::bindings::class_types::cbaseentity::CBaseEntity>());
+            local_data.v712_box_top = m.top;
+            local_data.v712_box_bot = m.bot;
+            local_data.v712_head_top = m.head_top;
+            local_data.v712_head_bot = m.head_bot;
+            local_data.v712_grp_top = m.grp_top;
+            local_data.v712_grp_body = m.grp_body;
+            local_data.v712_box_ok = m.ok;
+            local_data.v712_box_idx = target_idx as u32;
+            local_data.v712_box_t = now;
+            if now >= local_data.v712_log_next {
+                local_data.v712_log_next = now + 1.5;
+                log::info!(
+                    "TF2BOT v7.12 box: ok={} h={:.1} top={:+.1} bot={:+.1} origin={:+.1} head=[{:+.1},{:+.1}] grp={}/{} scatter={} dist={:.0}",
+                    m.ok as u8,
+                    m.h(),
+                    m.top - target.z,
+                    m.bot - target.z,
+                    0.0,
+                    m.head_top - target.z,
+                    m.head_bot - target.z,
+                    m.grp_top,
+                    m.grp_body,
+                    scatter as u8,
+                    distance3(origin, target)
+                );
+            }
+        }
+    }
+    let boxm = super::v712_apply::BoxM {
+        top: local_data.v712_box_top,
+        bot: local_data.v712_box_bot,
+        head_top: local_data.v712_head_top,
+        head_bot: local_data.v712_head_bot,
+        grp_top: local_data.v712_grp_top,
+        grp_body: local_data.v712_grp_body,
+        ok: local_data.v712_box_ok,
+    };
+    let aim_z = super::v712_apply::aim_z(
+        (!is_titan).then_some(&boxm),
+        target.z,
+        scatter,
+        mood.head_u,
+    );
+    let aim_h_u = aim_z - target.z;
+    aim_point.z = aim_z + (aim_point.z - target.z);
     if !is_titan && now >= local_data.v78_log_next {
         local_data.v78_log_next = now + 2.0;
         log::info!(
@@ -1656,9 +1749,11 @@ pub(super) fn human_aim(
     if !is_titan && now >= local_data.v77_log_next {
         local_data.v77_log_next = now + 1.5;
         log::info!(
-            "TF2BOT v7.7 aim: hit_boost={} head_u={:.0} amp={:.2} cone={:.2} dist={:.0} mood_amp={:.2}",
+            "TF2BOT v7.7 aim: hit_boost={} head_u={:.0} (mood {:.0}) scatter={} amp={:.2} cone={:.2} dist={:.0} mood_amp={:.2}",
             v77_hit as u8,
+            aim_h_u,
             mood.head_u,
+            scatter as u8,
             mood.amp_scale,
             mood.cone_scale,
             distance3(origin, target),
@@ -1717,15 +1812,41 @@ pub(super) fn human_aim(
         p.pilot_acquire_delay_min_s + local_data.aim_acquire_jit + air_extra
     }; // v3.8 削弱: 反应 0.18→0.30
     // v7.6 距离-反应曲线: 越近越快 (220u ×0.40 → 1200u+ ×1.0), 但最短仍 ~0.046s 不瞬锁
-    let v76_dist = distance3(origin, target);
     let reaction = reaction
         * super::v76_apply::react_scale_by_dist(v76_dist)
         * super::v77_apply::react_mult()
         * if v77_hit { super::v77_apply::hit_react_mult() } else { 1.0 };
+    // v7.10 人类反应下限: 索敌 ≥0.10s / 受击 ≥0.06s (防瞬锁, 保留真人感)
+    let reaction = if is_titan {
+        reaction
+    } else {
+        reaction.max(if v77_hit {
+            super::v710_apply::HIT_REACT_FLOOR
+        } else {
+            super::v710_apply::REACT_FLOOR
+        })
+    };
     if now - local_data.aim_target_since >= reaction {
         local_data.aim_goal = exact;
     }
     let mut desired = local_data.aim_goal;
+
+    // v7.11 预瞄动作: 反应窗内不再"完全不动 → 到点猛甩", 线性预热转头 ≤14°
+    // (人先动眼/动枪, 击杀回放里是连续曲线, 没有 0→345°/s 的瞬甩)
+    if !is_titan && !react_boost {
+        let el = now - local_data.aim_target_since;
+        if el >= 0.0 && el < reaction {
+            let budget = super::v711_apply::preturn_budget(reaction, el);
+            let dy = wrap_yaw_delta(exact.y - desired.y);
+            let dp = exact.x - desired.x;
+            let gap = (dy * dy + dp * dp).sqrt();
+            if gap > 0.5 {
+                let f = (budget / gap).min(1.0);
+                desired.y = wrap_yaw_delta(desired.y + dy * f);
+                desired.x += dp * f;
+            }
+        }
+    }
 
     // v6.2 首次甩枪轻微过冲/回稳 (参考包 initial_overshoot_deg): 0.22s 线性衰减回落
     // 只在「上一帧没在甩 → 这一帧要甩」的沿触发 (铁驭专用; 泰坦走 titan_optics 不掺)
@@ -1774,7 +1895,12 @@ pub(super) fn human_aim(
             super::v76_apply::noise_scale_by_dist(v76_dist) // v7.6 越近瞄得越稳
                 * super::v77_apply::noise_mult() // v7.7 准度 +两档
                 * if wc == 1 { 1.0 } else { super::v78_apply::far_comp(v76_dist) } // v7.8 中远距回收惩罚
-                * if v77_hit { super::v77_apply::hit_noise_mult() } else { 1.0 }
+                * if v77_hit {
+                    super::v77_apply::hit_noise_mult() * super::v710_apply::hit_noise_mult()
+                } else {
+                    1.0
+                }
+                * super::v710_apply::noise_scale(v76_dist) // v7.10 近距微收 (保留散布)
         }; // v7.5 距离精度
 
     let raw_desired = desired; // v3.8 开火锥角用无噪声真实目标角
@@ -1829,6 +1955,11 @@ pub(super) fn human_aim(
         k *= super::v77_apply::track_mult()
             * if v77_hit { super::v77_apply::hit_track_mult() } else { 1.0 };
     }
+    if !is_titan {
+        // v7.10 贴脸黏枪: 只放大跟枪增益, 转速/单帧钳位不动 (不会瞬锁)
+        k *= super::v710_apply::track_stick(v76_dist)
+            * if v77_hit { super::v710_apply::hit_track_mult() } else { 1.0 };
+    }
     if fast_air {
         // v4.7.1: 高速空中目标跟踪增益打折 (旧 0.69) → v6.1 按空中散布惩罚缩放 (1.0 - 0.31*scale)
         k *= 1.0 - 0.31 * p.pilot_air_spread_penalty_scale;
@@ -1844,7 +1975,8 @@ pub(super) fn human_aim(
         // v4.22 (参考包 v4.9.2): 泰坦转枪 320°/s
         titan_optics(local_data.titan).max_turn_deg_per_sec
     } else if react_boost {
-        420.
+        // v7.11 去挂感: 受击急转 420 → 330°/s (180° 回身 0.55s, 才是人转头)
+        super::v711_apply::REACT_MAX_W
     } else {
         // v6.1: 铁驭最大跟踪角速度按预设缩放 (旧 250)
         // v7.6: 越近跟枪角速度上限越高 (泼水时可快速跟住横移目标)
@@ -1874,7 +2006,7 @@ pub(super) fn human_aim(
         let max_step = if is_titan {
             titan_optics(local_data.titan).max_turn_deg_per_sec
         } else if react_boost {
-            380.
+            super::v711_apply::REACT_MAX_STEP // v7.11: 380 → 300°/s
         } else {
             260. * track_scale
                 * super::v76_apply::track_speed_scale_by_dist(v76_dist) // v6.1 单帧硬钳位; v7.6 近距提速
@@ -1948,7 +2080,12 @@ pub(super) fn human_aim(
             * super::v77_apply::cone_mult() // v7.7 准度 +两档
             * super::v78_apply::fire_cone_mult() // v7.8 开火频率 +两档 (更敢扣扳机)
             * if wc == 1 { 1.0 } else { super::v78_apply::far_comp(v76_dist) }
-            * if v77_hit { super::v77_apply::hit_cone_mult() } else { 1.0 } // v7.7 受击更早扣扳机
+            * if v77_hit {
+                super::v77_apply::hit_cone_mult() * super::v710_apply::hit_cone_mult()
+            } else {
+                1.0
+            }
+            * super::v710_apply::cone_boost(v76_dist) // v7.10 越近越敢先扣扳机
             * if suppress { 2.2 } else { 1.0 }
     };
 
@@ -1967,8 +2104,17 @@ pub(super) fn human_aim(
     let in_fov = off_yaw <= aim_hfov && off_pitch <= aim_vfov;
 
     // v7.4: 被打了立刻扣扳机 (威慑) —— 压制窗内只要在正面 ±40° 就允许开火
-    let can = (remain_true <= cone.min(v63_preaim.1) && (in_fov || react_boost || blind_ok))
-        || (suppress && in_fov && remain_true <= 40.0);
+    // v7.10 见人就射: 目标已在正面视野的 "见人就射" 角窗内 (近 18° → 远 10°) 就先扣扳机,
+    // 命中靠跟枪收口 (人类泼水感), 不是靠零误差
+    let snap_fire = !is_titan
+        && in_fov
+        && remain_true <= super::v710_apply::snap_fire_deg(v76_dist)
+        && wc != 1;
+    let can = ((remain_true <= cone.min(v63_preaim.1) && (in_fov || react_boost || blind_ok))
+        || (suppress && in_fov && remain_true <= 40.0)
+        || snap_fire)
+        // v7.12 散弹射程门: 620u 外只接近不打 (日志里 2200u 还在放空枪)
+        && super::v712_apply::fire_allowed(scatter, distance3(origin, target));
     (local_data.aim_cur, can)
 }
 
@@ -3627,10 +3773,12 @@ pub(super) fn update_damage_react(
             local_data.react_start = now;
             // v7.4: 受击反应 0.09~0.14 → 0.04~0.09s, 并开 0.9s 压制窗 (立刻开火威慑)
             let _ = jitter;
-            local_data.react_delay = pr.pilot_hit_react_delay_min_s.min(0.04)
-                + thread_rng().gen_range(0. .. 0.05);
+            // v7.10 真人感: 受击回身 0.06~0.12s (人类下限)
+            let _ = pr.pilot_hit_react_delay_min_s;
+            local_data.react_delay = super::v710_apply::HIT_REACT_FLOOR
+                + thread_rng().gen_range(0. .. 0.06);
             local_data.v73_suppress_until = now + 0.9;
-            local_data.v77_boost_until = now + super::v77_apply::hit_boost_s(); // v7.7 受击爆发 1.4s
+            local_data.v77_boost_until = now + super::v710_apply::HIT_BOOST_S; // v7.7 受击爆发; v7.10 拉到 1.8s
             local_data.react_until = now + 2.8;
         }
     }

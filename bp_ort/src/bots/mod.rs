@@ -402,6 +402,27 @@ pub(super) struct BotData {
     v79_wall_next: f32,
     v79_log_next: f32,
     v79_click_on: bool, // v7.9b 半自动松键/按键交替 (按住只响 1 枪)
+    // ---- v7.11 预瞄增强: 最后见过的敌人 (胸口点 + 速度) ----
+    v711_last_seen_pos: Vector3,
+    v711_last_seen_vel: Vector3,
+    v711_last_seen_t: f32,
+    // ---- v7.12 真值命中盒 (trace 实测, 替掉拍脑袋的 36u/56u) ----
+    v712_box_top: f32,
+    v712_box_bot: f32,
+    v712_head_top: f32,
+    v712_head_bot: f32,
+    v712_grp_top: i32,
+    v712_grp_body: i32,
+    v712_box_ok: bool,
+    v712_box_t: f32,
+    v712_box_idx: u32,
+    v712_log_next: f32,
+    // ---- v7.13 压枪钳位 (武器脚本真值算出: 稳态后坐×1.8) ----
+    v713_pc_x: f32,
+    v713_pc_y: f32,
+    v713_punch_lx: f32, // v7.13 压枪滞后状态 (拟人: 0.08s 一阶滞后)
+    v713_punch_ly: f32,
+    v713_punch_t: f32,
 }
 
 #[derive(Debug)]

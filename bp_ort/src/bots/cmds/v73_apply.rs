@@ -115,14 +115,17 @@ pub(super) fn pilot_preset() -> crate::sweaty_human_preset_v6_1::BotTuningPreset
 // ---------------------------------------------------------------- 压枪 (真实后坐力抵消)
 
 /// 读武器后坐力 (punch) 并返回要减掉的 (pitch, yaw) 角度; 异常值 (|x|>15°) 直接丢弃
-pub(super) fn punch_compensation(player: &CPlayer) -> (f32, f32) {
+/// v7.13: 钳位改成外部传进来的**武器脚本真值** (v713_apply::punch_clamp), 不再用拍脑袋的常数
+pub(super) fn punch_compensation(player: &CPlayer, clamp_x: f32, clamp_y: f32) -> (f32, f32) {
     let lp = &player.m_currentFrameLocalPlayer;
     let px = lp.m_vecPunchWeapon_Angle.x + lp.m_vecPunchBase_Angle.x;
     let py = lp.m_vecPunchWeapon_Angle.y + lp.m_vecPunchBase_Angle.y;
-    if !px.is_finite() || !py.is_finite() || px.abs() > 15.0 || py.abs() > 15.0 {
+    if !px.is_finite() || !py.is_finite() || px.abs() > 20.0 || py.abs() > 20.0 {
         return (0.0, 0.0);
     }
-    (px.clamp(-7.0, 7.0), py.clamp(-4.0, 4.0))
+    // v7.13 真值钳位: 稳态后坐×1.8 (脚本算出来的), 0 则退回 1.5° 兜底
+    let (cx, cy) = (if clamp_x > 0.0 { clamp_x } else { 1.5 }, if clamp_y > 0.0 { clamp_y } else { 1.5 });
+    (px.clamp(-cx, cx), py.clamp(-cy, cy))
 }
 
 // ---------------------------------------------------------------- 开火节拍

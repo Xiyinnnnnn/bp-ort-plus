@@ -59,6 +59,10 @@ pub(super) mod v76_apply; // v7.6 雷/烟/炸蛛强化闪避 + 距离反应/开�
 pub(super) mod v77_apply; // v7.7 准度两档 + 胸/头打点 + 受击临时爆发
 pub(super) mod v78_apply; // v7.8 开火频率两档 + 视距 4800 + 残血才找掩体
 pub(super) mod v79_apply; // v7.9 半自动扣成全自动 + 刚枪左右机动(蹭墙跑/bhop)
+pub(super) mod v710_apply; // v7.10 上压力+真人感: 见人就射/贴脸黏枪/被打必反打 (保留人类反应下限)
+pub(super) mod v711_apply; // v7.11 散弹枪线修正(打点28u/压枪不截断/垂判降) + 预瞄增强(预判×1.35/预热转头/丢视野记忆)
+pub(super) mod v712_apply; // v7.12 真值命中盒打点 (trace 实测顶/底/头部 group, 不再猜 36u/56u)
+pub(super) mod v713_apply; // v7.13 压枪用武器脚本真值 (viewkick + springs 稳态后坐)
 
 pub fn reset_on_new_game() {
     hardpoint::reset_hardpoint(None, None);

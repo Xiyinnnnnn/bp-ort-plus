@@ -514,7 +514,14 @@ pub(super) fn iron_tick_and_apply_v62(
         // 声音线索优先, 没有就看前方 300u 有没有转角/门框
         let upcoming = match super::v59_apply::latest_cue_pos(my_idx, now) {
             Some(p) => Some(p),
-            None => corner_ahead_pos(helper, player, origin, goal_dir, speed_xy),
+            None => super::v711_apply::last_seen_preaim(
+                local_data.v711_last_seen_pos,
+                local_data.v711_last_seen_vel,
+                local_data.v711_last_seen_t,
+                now,
+            )
+            .map(|v| [v.x, v.y, v.z]) // v7.11 预瞄增强: 3s 内见过的敌人 → 提前把准星摆到他将露头的位置 (胸口高)
+            .or_else(|| corner_ahead_pos(helper, player, origin, goal_dir, speed_xy)),
         };
         let ang = compute_traverse_preaim(PreaimCtx {
             is_titan: false,
